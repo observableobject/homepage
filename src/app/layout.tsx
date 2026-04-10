@@ -2,8 +2,8 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "vf",
-  description: "—",
+  title: "",
+  description: "Vincent Frascello — designer & developer",
   icons: {
     icon: "/favicon.ico",
   },

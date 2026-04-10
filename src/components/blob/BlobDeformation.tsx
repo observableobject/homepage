@@ -8,6 +8,7 @@ import {
   deformationFragmentShader,
 } from './deformationShader';
 import { useResponsiveCanvas } from '@/hooks/useResponsiveCanvas';
+import { useIsMobile } from '@/hooks/useIsMobile';
 
 /**
  * Props for fine-tuning the blob deformation behavior.
@@ -78,6 +79,11 @@ export function BlobDeformation({
   const meshRef = useRef<THREE.Mesh>(null);
   const { camera } = useThree();
 
+  // AC 3: On mobile (< 768 px) blobs render at 50% of their desktop radius.
+  // useIsMobile is reactive — updates on orientation change without a page reload.
+  const isMobile = useIsMobile(768);
+  const effectiveRadius = isMobile ? radius * 0.5 : radius;
+
   // Responsive canvas handling — ensures renderer, camera aspect, and
   // resolution uniforms stay in sync with viewport changes (resize,
   // DPR change, orientation change, iOS address bar)
@@ -117,6 +123,13 @@ export function BlobDeformation({
       uOpacity: { value: opacity },
       uFresnelPower: { value: fresnelPower },
       uFresnelIntensity: { value: fresnelIntensity },
+      // Soap-bubble iridescent sheen hue seed (AC 11a).
+      // Default 0 gives a consistent starting hue; per-blob variation is the
+      // responsibility of the parent (e.g. BlobPhysicsController / BlobPhysicsScene).
+      uIridescentHue: { value: 0 },
+      // Blob speed normalised to [0, 1] for velocity-driven hue animation (AC 11b).
+      // BlobDeformation has no physics velocity, so stays 0 → slow ambient rotation.
+      uVelocitySpeed: { value: 0 },
     }),
     // Uniforms are created once and mutated in useFrame — intentional
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -264,7 +277,7 @@ export function BlobDeformation({
 
   return (
     <mesh ref={meshRef} position={position}>
-      <icosahedronGeometry args={[radius, detail]} />
+      <icosahedronGeometry args={[effectiveRadius, detail]} />
       <shaderMaterial
         vertexShader={deformationVertexShader}
         fragmentShader={deformationFragmentShader}

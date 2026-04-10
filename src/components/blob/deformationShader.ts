@@ -206,6 +206,25 @@ export const deformationFragmentShader = /* glsl */ `
   uniform float uFresnelIntensity;
   uniform vec2 uResolution; // Physical pixel resolution for resolution-aware effects
 
+  // ── Soap-bubble iridescence (AC 11a) ────────────────────────────────────────
+  // Per-blob hue seed (radians, 0–2π). Each blob gets a unique offset derived
+  // from its ID via the golden angle, producing maximally-spread rainbow hues
+  // across the blob population.
+  uniform float uIridescentHue;
+
+  // ── Velocity-driven hue animation (AC 11b) ───────────────────────────────────
+  // Blob speed in world units/s, normalised to [0, 1] before upload.
+  // Fast-moving blobs sweep through more hue variation per second.
+  uniform float uVelocitySpeed;
+
+  // ── Parallax sheen rotation (AC 11c) ─────────────────────────────────────────
+  // Angle (radians) derived each frame from the blob's NDC screen position and
+  // the current gravity / gyroscope direction.  Rotates the effective "virtual
+  // light source" used for the thin-film NdotL calculation, so the coloured
+  // highlight band sweeps around the surface as the blob moves or the device
+  // tilts — producing the parallax "viewing angle changes" effect.
+  uniform float uSheenAngle;
+
   varying vec3 vNormal;
   varying vec3 vWorldPosition;
   varying float vDisplacement;
@@ -239,6 +258,60 @@ export const deformationFragmentShader = /* glsl */ `
     env += vec3(0.05, 0.03, 0.07) * causticBlend;
 
     return env;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Soap-bubble thin-film iridescence (AC 11a)
+  //
+  // Physical basis: constructive/destructive interference of light reflected
+  // from the inner and outer surfaces of a thin soap film. The optical path
+  // difference (OPD) depends on:
+  //   OPD = 2 · n · d · cos(θ)
+  // where n = film refractive index (~1.34 for soap), d = film thickness,
+  // θ = viewing angle. Different wavelengths (R/G/B) peak at different OPDs,
+  // creating the characteristic rainbow colour that varies continuously with
+  // viewing angle across the sphere surface.
+  //
+  // Implementation: we approximate OPD via NdotV (cos θ at each fragment),
+  // then feed that phase into three cosine oscillators at the primaries'
+  // 120 ° phase offsets to reconstruct a spectrally-correct colour.
+  //
+  // soapFilmSpectrum — single thin-film layer at one effective thickness.
+  //   cosAngle : NdotV clamped to [0,1]  (1 = face-on, 0 = grazing edge)
+  //   hueShift : per-blob seed in radians (0–2π)
+  // ──────────────────────────────────────────────────────────────────────────
+  vec3 soapFilmSpectrum(float cosAngle, float hueShift) {
+    // Phase ∝ optical path difference for this viewing angle.
+    // Factor 15.708 ≈ 5π spans ~2.5 full rainbow cycles from centre to edge,
+    // matching the tight concentric bands visible on real soap bubbles.
+    // (1.0 - cosAngle) maps edge→0 as face-on→0, so bands radiate outward.
+    float phase = (1.0 - cosAngle) * 15.708 + hueShift;
+
+    // RGB spectral channels — primaries sit 120 ° (2π/3 rad) apart on the
+    // colour wheel, so the three cosines sweep through complementary hues.
+    float r = 0.5 + 0.5 * cos(phase);
+    float g = 0.5 + 0.5 * cos(phase + 2.09440);   // +120 °
+    float b = 0.5 + 0.5 * cos(phase + 4.18879);   // +240 °
+
+    return vec3(r, g, b);
+  }
+
+  // iridescentSheen — three stacked thin-film layers at different thicknesses.
+  //
+  // Each layer has a different spatial frequency and hue offset, mimicking the
+  // overlapping interference patterns produced by a real bubble whose thickness
+  // varies across its surface.  The weighted blend yields the complex, shifting
+  // rainbow seen on actual soap films.
+  vec3 iridescentSheen(float NdotV, float hueOffset) {
+    // Layer 1 – primary rainbow (d ≈ 1×)
+    vec3 layer1 = soapFilmSpectrum(NdotV,         hueOffset);
+    // Layer 2 – slightly thicker film (d ≈ 1.65×), offset hue
+    vec3 layer2 = soapFilmSpectrum(NdotV * 1.65,  hueOffset + 1.04720);  // +60 °
+    // Layer 3 – thinnest, high-frequency fine banding (d ≈ 2.7×)
+    vec3 layer3 = soapFilmSpectrum(NdotV * 2.70,  hueOffset + 3.66519);  // +210 °
+
+    // Weighted blend: primary layer dominates, finer layers add complexity
+    return layer1 * 0.55 + layer2 * 0.30 + layer3 * 0.15;
   }
 
   void main() {
@@ -330,6 +403,61 @@ export const deformationFragmentShader = /* glsl */ `
     caustic = caustic * 0.5 + 0.5;
     combinedColor += vec3(0.96, 0.97, 1.0) * caustic * 0.03 * NdotV;
 
+    // ── Soap-bubble iridescent sheen overlay (AC 11a + 11b + 11c) ───────────
+    // AC 11b: velocity-driven hue animation.
+    // At rest (uVelocitySpeed ≈ 0) the hue rotates very slowly (0.15 rad/s).
+    // At full speed (uVelocitySpeed = 1) it sweeps at 3.5 rad/s — a fast,
+    // vivid rainbow roll.  The linear mix means even gentle motion produces
+    // a noticeable shift, while fast movement gives dramatic colour cycling.
+    float hueRate  = mix(0.15, 3.5, uVelocitySpeed);
+    float dynHue   = uIridescentHue + uTime * hueRate;
+
+    // AC 11c: parallax sheen rotation — rotate the effective light direction
+    // used for the thin-film NdotV so the highlight band sweeps around the
+    // blob surface as it moves across the screen or the device tilts.
+    //
+    // Physical intuition: a real soap bubble's rainbow shifts as you move your
+    // head — a different part of the sphere faces you, so the optical-path-
+    // difference (and therefore colour) changes.  Here we simulate that by
+    // computing a "virtual light source" direction from uSheenAngle and mixing
+    // its NdotL with the viewer NdotV before feeding into iridescentSheen().
+    //
+    // uSheenAngle (radians) is updated every frame in PhysicsBlob from:
+    //   • blob NDC position  → gives parallax as the blob drifts
+    //   • gravity/gyro direction → gives tilt response on mobile & mouse
+    //
+    // Light sits slightly in front of the blob (z=0.8) so grazing angles
+    // still illuminate and the directional pull reads naturally.
+    vec3 sheenLightDir = normalize(vec3(
+      cos(uSheenAngle) * 0.55,
+      sin(uSheenAngle) * 0.55,
+      0.8
+    ));
+    float NdotL = abs(dot(N, sheenLightDir));
+
+    // Blend NdotV (eye angle) with NdotL (virtual light angle).
+    // Weight 0.45 toward NdotL: enough to produce a visible highlight
+    // rotation without overriding the Fresnel edge silhouette.
+    float sheenNdotV = mix(NdotV, NdotL, 0.45);
+
+    // Compute thin-film spectral colour using the blended angle.
+    vec3 sheenColor = iridescentSheen(sheenNdotV, dynHue);
+
+    // Blend weight: strongest at grazing edges (pow falloff from 1-NdotV),
+    // further boosted by the Fresnel rim so iridescence concentrates where
+    // the soap-bubble effect is most visible on a real bubble.
+    // Clamped to 0.62 so the underlying glass/tint colour is never completely
+    // replaced — the sheen sits "on top" as a translucent spectral film.
+    float sheenWeight = clamp(
+      pow(1.0 - NdotV, 1.4) * 0.65 + fresnel * 0.30,
+      0.0, 0.62
+    );
+
+    // Mix: blend existing glass/tint colour toward the spectral sheen.
+    // At fully face-on pixels (sheenWeight ≈ 0) the tint dominates;
+    // at edges (sheenWeight ≈ 0.62) roughly 2/3 of the colour is spectral.
+    combinedColor = mix(combinedColor, sheenColor, sheenWeight);
+
     // --- Final alpha ---
     // More opaque at edges (Fresnel), subtle body, slightly more near mouse
     float centerTransparency = NdotV * 0.10;
@@ -363,4 +491,11 @@ export const defaultDeformationUniforms = {
   uOpacity: { value: 0.30 },                                    // Lower base opacity for ethereal transparency
   uFresnelPower: { value: 2.8 },                                // Sharper edge definition against light bg
   uFresnelIntensity: { value: 1.4 },                            // Stronger edge glow for glass look
+  // Soap-bubble iridescent sheen (AC 11a) — per-blob hue seed in radians [0, 2π]
+  uIridescentHue: { value: 0 },
+  // Velocity-driven hue speed (AC 11b) — normalised blob speed [0, 1]
+  uVelocitySpeed: { value: 0 },
+  // Parallax sheen rotation (AC 11c) — angle in radians from blob screen position
+  // + gravity/gyroscope direction; updated every frame in PhysicsBlob
+  uSheenAngle: { value: 0 },
 };

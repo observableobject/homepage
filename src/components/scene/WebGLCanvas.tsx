@@ -3,8 +3,7 @@
 import { Canvas } from "@react-three/fiber";
 import { Suspense } from "react";
 import * as THREE from "three";
-import { BlobFollowGroup } from "@/components/blob/BlobMesh";
-import { BlobDeformation } from "@/components/blob/BlobDeformation";
+import { BlobPhysicsScene } from "@/components/blob/BlobPhysicsScene";
 
 /**
  * WebGLCanvas — Root Three.js scene infrastructure.
@@ -62,8 +61,9 @@ export function WebGLCanvas() {
  * because it's rendered inside <Canvas>.
  *
  * Architecture:
- * - BlobFollowGroup: Smoothly moves the blob toward mouse cursor (AC 2)
- * - BlobDeformation: Handles ambient animation + mouse proximity effects (AC 1 + AC 3)
+ * - BlobPhysicsScene: Orchestrates bouncing blob physics (AC 4/5/6/8/9)
+ *   - GravityBridge: gyro/mouse → gravityRef each frame (AC 4c)
+ *   - PhysicsBlob: per-blob physics, deformation, click-to-split
  */
 function SceneContents() {
   return (
@@ -92,10 +92,15 @@ function SceneContents() {
         color="#e0e8ff"
       />
 
-      {/* Blob with mouse-following wrapper */}
-      <BlobFollowGroup>
-        <BlobDeformation />
-      </BlobFollowGroup>
+      {/*
+       * Physics-driven blob system (BlobPhysicsScene):
+       * - GravityBridge (inside Scene) reads gyro or mouse → writes gravityRef
+       * - Gyroscope directional gravity replaces mouse when sensor is active (AC 4c)
+       * - Mouse cursor acts as directional gravity on desktop / no-gyro (AC 5)
+       * - Each PhysicsBlob bounces off all 4 viewport edges (AC 8 / 9)
+       * - Clicking a blob splits it into two children (AC 6)
+       */}
+      <BlobPhysicsScene />
     </>
   );
 }
