@@ -21,10 +21,10 @@ import { checkWebGLSupport } from '@/lib/performance';
  */
 
 // Dynamic import — splits the simulation into a separate chunk loaded after FCP
-const GrayScottScene = dynamic(
+const FluidScene = dynamic(
   () =>
-    import('@/components/gray-scott/GrayScottScene').then((mod) => ({
-      default: mod.GrayScottScene,
+    import('@/components/fluid/FluidScene').then((mod) => ({
+      default: mod.FluidScene,
     })),
   {
     ssr: false, // WebGL requires browser APIs — skip server rendering
@@ -135,7 +135,7 @@ function LazySceneInner() {
         willChange: 'opacity',
       }}
     >
-      <GrayScottScene />
+      <FluidScene />
     </div>
   );
 }

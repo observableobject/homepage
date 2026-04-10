@@ -9,10 +9,10 @@
  * Chosen over React context because the palette changes originate deep inside
  * a rAF loop and do not go through React state at all.
  *
- * Palette index map (mirrors displayShader.ts PaletteIndex):
- *   0 = "Geidi Prime"  — grayscale infrared, dark industrial
- *   1 = "Faded Acid"   — muted desaturated psychedelic (default)
- *   2 = "Abyssal"      — bioluminescent deep sea, electric cyan
+ * Palette index map (mirrors fluid/shaders.ts DISPLAY_FRAG palettes):
+ *   0 = "Jovian"     — mahogany → ochre → cream → amber (Jupiter GRS)
+ *   1 = "Magma"      — indigo-black → magenta → amber → cream (lava lamp)
+ *   2 = "CloudAtlas" — void → midnight → cerulean → white (Earth from orbit)
  */
 
 export type PaletteIndex = 0 | 1 | 2;
@@ -20,55 +20,55 @@ export const PALETTE_COUNT = 3 as const;
 
 // ─── Accent color definitions ─────────────────────────────────────────────────
 //
-// Each accent is a representative "highlight" color extracted from the
-// corresponding palette's bright zone. Used by UI overlays (EmailIcon)
-// to harmonise with the active simulation aesthetic.
+// Each accent is a representative highlight color from the mid-bright zone of
+// the corresponding fluid palette. Used by UI overlays (EmailIcon) to harmonise
+// with the active simulation aesthetic.
 //
-// Source values:
-//   Geidi Prime — palette_geidi t≈0.75: carbon steel → pale infrared
-//     → vec3(0.630, 0.612, 0.590) → #A19C97 warm steel-gray
-//   Faded Acid  — palette_faded_acid t≈0.60: dusty chartreuse → muted mauve
-//     → vec3(0.52, 0.43, 0.34) but leaning chartreuse → #8C9B50 olive-green
-//   Abyssal     — palette_abyssal t≈0.65: deep teal → vivid cyan
-//     → vec3(0.030, 0.540, 0.670) → #0FB8D8 electric teal-cyan
+// Source: DISPLAY_FRAG palette functions in fluid/shaders.ts (t ≈ 0.70-0.85):
+//   Jovian     — palette_jovian  t≈0.75: warm cream-tan → #F4DC9F
+//   Magma      — palette_magma   t≈0.60: hot amber gold  → #F5B932
+//   CloudAtlas — palette_cloud   t≈0.55: clear cerulean  → #78BEF0
 //
 // All values are RGBA CSS strings so components can apply transparency.
 
 export interface PaletteAccent {
-  /** Primary accent color as CSS hex or rgb string */
+  /** Primary accent color as CSS hex string */
   color: string;
-  /** Lighter translucent variant for borders / glows */
+  /** Translucent variant for borders / glows */
   colorAlpha: (alpha: number) => string;
-  /** Raw RGB components for custom alpha compositions */
+  /** Raw RGB components [0-255] for custom alpha compositions */
   r: number;
   g: number;
   b: number;
 }
 
 export const PALETTE_ACCENTS: readonly PaletteAccent[] = [
-  // 0: Geidi Prime — warm infrared steel
+  // 0: Jovian — warm cream (Jupiter atmospheric band highlight)
+  // palette_jovian at t≈0.75: mix(ochre, cream) ≈ rgb(244, 220, 160)
   {
-    color: "#C4BAA8",
-    r: 196,
-    g: 186,
-    b: 168,
-    colorAlpha: (a) => `rgba(196, 186, 168, ${a})`,
+    color: "#F4DC9F",
+    r: 244,
+    g: 220,
+    b: 160,
+    colorAlpha: (a) => `rgba(244, 220, 160, ${a})`,
   },
-  // 1: Faded Acid — dusty chartreuse / olive (default palette)
+  // 1: Magma — amber gold (lava lamp molten highlight)
+  // palette_magma at t≈0.60: mix(magenta, amber) peak ≈ rgb(245, 185, 50)
   {
-    color: "#8C9B50",
-    r: 140,
-    g: 155,
-    b: 80,
-    colorAlpha: (a) => `rgba(140, 155, 80, ${a})`,
+    color: "#F5B932",
+    r: 245,
+    g: 185,
+    b: 50,
+    colorAlpha: (a) => `rgba(245, 185, 50, ${a})`,
   },
-  // 2: Abyssal — electric bioluminescent cyan
+  // 2: CloudAtlas — cerulean (Earth atmosphere / nebula highlight)
+  // palette_cloud at t≈0.55: mid cerulean ≈ rgb(120, 190, 240)
   {
-    color: "#0FC8E8",
-    r: 15,
-    g: 200,
-    b: 232,
-    colorAlpha: (a) => `rgba(15, 200, 232, ${a})`,
+    color: "#78BEF0",
+    r: 120,
+    g: 190,
+    b: 240,
+    colorAlpha: (a) => `rgba(120, 190, 240, ${a})`,
   },
 ] as const;
 
@@ -76,12 +76,12 @@ export const PALETTE_ACCENTS: readonly PaletteAccent[] = [
 
 type PaletteListener = (index: PaletteIndex) => void;
 
-let _current: PaletteIndex = 1; // matches DEFAULT_PALETTE_INDEX in displayShader.ts
+let _current: PaletteIndex = 0; // matches DEFAULT_PALETTE_INDEX in fluid/params.ts (Jupiter)
 const _listeners = new Set<PaletteListener>();
 
 /**
  * Notify all subscribers that the palette has changed.
- * Called by GrayScottScene when the P key cycles the palette.
+ * Called by FluidScene when the P key cycles the palette.
  * Safe to call from inside a rAF loop — just iterates a Set.
  */
 export function notifyPaletteChange(index: PaletteIndex): void {
