@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f8f9fc;
+  --foreground: #2a2a3a;
+  --glow-primary: rgba(180, 190, 220, 0.15);
+  --glow-secondary: rgba(200, 185, 215, 0.10);
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  height: 100dvh; /* Dynamic viewport height — adapts to iOS Safari address bar */
+  overflow: hidden;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+  /* Prevent default touch behaviors (scroll, zoom, pull-to-refresh)
+     so touch interactions map directly to blob interaction */
+  touch-action: none;
+  -ms-touch-action: none;
+}
+
+/* Ensure canvas elements receive touch events without browser interference */
+canvas {
+  touch-action: none;
+  -ms-touch-action: none;
+}
+
+/* Ethereal ambient background — subtle radial glow for depth */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 80% 60% at 50% 45%,
+      var(--glow-primary) 0%,
+      transparent 70%
+    ),
+    radial-gradient(
+      ellipse 60% 50% at 35% 55%,
+      var(--glow-secondary) 0%,
+      transparent 65%
+    ),
+    radial-gradient(
+      ellipse 50% 40% at 70% 40%,
+      rgba(190, 200, 225, 0.08) 0%,
+      transparent 60%
+    );
+}
+
+/* Subtle vignette for depth — darkens edges ever so slightly */
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 85% 85% at 50% 50%,
+    transparent 50%,
+    rgba(220, 222, 230, 0.25) 100%
+  );
+}
+
+#__next {
+  width: 100%;
+  height: 100%;
+}
+
+/* 404 page return link hover */
+.not-found-link:hover {
+  opacity: 0.35 !important;
+}
+
+/* Placeholder page styling — consistent across future route stubs */
+.placeholder-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  background: var(--background);
+}
+
+.placeholder-text {
+  font-size: 0.65rem;
+  letter-spacing: 0.35em;
+  text-transform: uppercase;
+  opacity: 0.2;
+  color: var(--foreground);
+  font-family: system-ui, -apple-system, sans-serif;
+  user-select: none;
+}
