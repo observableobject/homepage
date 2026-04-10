@@ -20,11 +20,11 @@ import { checkWebGLSupport } from '@/lib/performance';
  * then hydrates the 3D scene in the background.
  */
 
-// Dynamic import — splits Three.js into a separate chunk loaded after FCP
-const WebGLCanvas = dynamic(
+// Dynamic import — splits the simulation into a separate chunk loaded after FCP
+const GrayScottScene = dynamic(
   () =>
-    import('@/components/scene/WebGLCanvas').then((mod) => ({
-      default: mod.WebGLCanvas,
+    import('@/components/gray-scott/GrayScottScene').then((mod) => ({
+      default: mod.GrayScottScene,
     })),
   {
     ssr: false, // WebGL requires browser APIs — skip server rendering
@@ -135,7 +135,7 @@ function LazySceneInner() {
         willChange: 'opacity',
       }}
     >
-      <WebGLCanvas />
+      <GrayScottScene />
     </div>
   );
 }

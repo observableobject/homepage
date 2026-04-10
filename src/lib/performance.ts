@@ -119,3 +119,18 @@ export function checkWebGLSupport(): {
     return { supported: false, performant: false };
   }
 }
+
+/**
+ * Check specifically for WebGL2 support.
+ * Gray-Scott simulation requires WebGL2 for float texture ping-pong.
+ */
+export function checkWebGL2Support(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    return gl !== null;
+  } catch {
+    return false;
+  }
+}
