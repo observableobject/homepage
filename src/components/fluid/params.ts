@@ -1,23 +1,24 @@
 /**
  * params.ts — Navier-Stokes Fluid Simulation Configuration
  *
- * Sub-AC 3a: Parameters tuned for "thick gas" behavior:
- *   - velocityDissipation 0.995 → momentum lasts ~3s at 60fps
- *   - densityDissipation  0.999 → dye persists ~7s before halving
- *   - densityDiffusion    0.0   → crisp lava-lamp blob boundaries
- *   - curl                40    → strong vorticity confinement, Great Red Spot–scale eddies
- *   - buoyancy            1.2   → warm dye floats, cool dye sinks (lava-lamp convection)
+ * Sub-AC 2b-ii Jupiter-storm horizontal banding calibration:
+ *   - velocityDissipation 0.9975 → momentum lasts ~8s at 60fps (up from 0.997)
+ *   - densityDissipation  0.9995 → dye persists ~10s before halving
+ *   - densityDiffusion    0.0   → crisp band boundaries
+ *   - curl / confinementEpsilon 0.38 → strong vortex retention, GRS-scale eddies
+ *   - buoyancy            0.0   → no vertical convection (horizontal banding dominates)
+ *   - viscosity           8e-5  → gas-giant inviscid regime; shear layers stay sharp
  *
- * Design targets (visual): Jupiter's Great Red Spot, lava lamp, food colouring
- * in glycerin, Earth cloud systems from orbit.
+ * Design targets (visual): Jupiter storm bands, layered shear flow, stable vortex retention.
+ * Horizontal banding from near-zonal Mode 0 stream function + strongly zonal anchor forces.
  *
- * Key contrast to "water-like" behaviour (explicitly avoided):
- *   Water: velocityDissipation ≈ 0.90-0.95 → snap-back in < 0.5 s
- *   Thick gas: 0.995 → retains 60% momentum after 1.67 s, 37% after 3.3 s
+ * Key contrast to prior "lava-lamp" aesthetic (Sub-AC 2b-i):
+ *   Lava lamp: buoyancy=1.2, curl=0.18, viscosity=2.5e-4 → vertical blobs
+ *   Jupiter:   buoyancy=0.0, curl=0.38, viscosity=8e-5  → horizontal bands + stable vortices
  */
 
-export type PaletteIndex = 0 | 1 | 2;
-export const PALETTE_COUNT = 3 as const;
+export type PaletteIndex = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+export const PALETTE_COUNT = 7 as const;
 /** Default palette: Jovian (index 0) */
 export const DEFAULT_PALETTE_INDEX: PaletteIndex = 0;
 
@@ -184,18 +185,19 @@ export const DESKTOP_CONFIG: FluidConfig = {
   dyeWidth:  1024,
   dyeHeight: 1024,
 
-  // ── SUB-AC 3a THICK GAS PARAMETERS ─────────────────────────────────────
-  velocityDissipation: 0.995, // momentum lasts ~3 s — thick gas, not water
-  densityDiffusion:    0.0,   // no spatial spread — crisp lava-lamp blobs
-  densityDissipation:  0.999, // dye persists ~7 s — food-colouring in glycerin
-  curl:                40,    // strong vortex maintenance — Great Red Spot scale
-  buoyancy:            1.2,   // warm floats, cool sinks — lava-lamp convection
+  // ── SUB-AC 2b-ii JUPITER-STORM HORIZONTAL BANDING PARAMETERS ──────────────
+  velocityDissipation: 0.9975, // momentum lasts ~8 s — zonal jets coast horizontally
+  densityDiffusion:    0.0,    // no spatial spread — crisp band boundaries
+  densityDissipation:  0.9995, // dye persists ~10 s — bands stay vivid
+  curl:                0.38,   // confinementEpsilon — stable band-boundary vortices
+  buoyancy:            0.0,    // no vertical convection — horizontal banding dominates
 
-  // ── SUB-AC 3.2: Viscosity diffusion ────────────────────────────────────
-  // Nearly inviscid thick gas — diffusion barely changes field (α=10000 >> 4).
-  // Mild noise suppression without damping large-scale vortex structures.
-  viscosity:           1e-4,  // kinematic viscosity ν — low = nearly inviscid
-  diffusionIterations: 20,    // Jacobi iterations — 20 is accurate at low ν
+  // ── SUB-AC 2b-ii: Viscosity diffusion (gas-giant inviscid regime) ────────
+  // Jupiter regime: ν=8e-5 barely affects the velocity field (α=12500 >> 4),
+  // only removing sub-pixel grid-noise aliasing. Shear layers between bands
+  // remain sharp, matching the observed planetary-scale jet structure.
+  viscosity:           8e-5,   // kinematic viscosity ν — gas-giant inviscid regime
+  diffusionIterations: 20,     // Jacobi iterations — still converges in <5 at ν=8e-5
 
   pressureIterations:  30,    // high-quality incompressibility
   splatRadius:         0.28,

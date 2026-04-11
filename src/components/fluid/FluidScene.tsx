@@ -3,6 +3,7 @@
 import { useRef, useState, useCallback, useEffect } from "react";
 import { FluidCanvas, FluidCanvasHandle } from "./FluidCanvas";
 import { MicIndicator } from "@/components/ui/MicIndicator";
+import { MobileHUD } from "./MobileHUD";
 import { useMicrophone } from "@/hooks/useMicrophone";
 import {
   notifyPaletteChange,
@@ -11,8 +12,16 @@ import {
 } from "@/lib/paletteStore";
 import type { PaletteIndex } from "@/lib/paletteStore";
 import {
+  notifyDriftSpeedChange,
+  getDriftSpeedIndex,
+  DRIFT_SPEED_COUNT,
+  DRIFT_SPEED_MULTIPLIERS,
+  type DriftSpeedIndex,
+} from "@/lib/driftSpeedStore";
+import {
   VERT_SRC,
   ADVECT_VELOCITY_FRAG,
+  MACRO_DRIFT_FRAG,
   ADD_FORCES_FRAG,
   BODY_FORCE_FRAG,
   ANCHOR_SITES_FRAG,
@@ -25,6 +34,9 @@ import {
   ADVECT_DYE_FRAG,
   DYE_INJECT_FRAG,
   DYE_BAND_INJECT_FRAG,
+  VEL_DAMP_FRAG,
+  VEL_RADIAL_INJECT_FRAG,
+  VEL_RADIAL_SUCK_FRAG,
   DISPLAY_FRAG,
 } from "./shaders";
 import {
@@ -64,11 +76,15 @@ function compileShader(
 function linkProgram(
   gl: WebGL2RenderingContext,
   vertSrc: string,
-  fragSrc: string
+  fragSrc: string,
+  name?: string
 ): WebGLProgram | null {
   const vert = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
   const frag = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
-  if (!vert || !frag) return null;
+  if (!vert || !frag) {
+    if (name) console.error(`[FluidSim] Shader compile failed: ${name}`);
+    return null;
+  }
 
   const prog = gl.createProgram();
   if (!prog) return null;
@@ -120,6 +136,41 @@ const IS_MOBILE_DEVICE =
 
 const PRESSURE_ITERATIONS = IS_MOBILE_DEVICE ? 15 : 30;
 
+// ─── Sub-AC 2b-iii-C: NaN / blow-up detection and recovery ───────────────────
+//
+// At edge-case speed settings (min 0.25× or max 4×) the explicit Euler
+// confinement step is the primary instability risk.  Two complementary
+// mechanisms work together to prevent and recover from numerical blow-up:
+//
+//   1. GPU-side (GLSL):
+//      CONFINEMENT_FRAG, ADVECT_VELOCITY_FRAG and GRAD_SUBTRACT_FRAG each
+//      contain isnan()/isinf() guards and a 50 grid-cell/step magnitude clamp.
+//      These fire per-fragment and stop NaN propagation at the source texel.
+//
+//   2. CPU-side (this file):
+//      Every NAN_CHECK_INTERVAL frames, readPixels samples 4 pixels from the
+//      velocity texture FBO.  If any value is NaN, Inf, or exceeds
+//      VEL_BLOW_UP_THRESHOLD the full velocity field is zeroed by clearing both
+//      ping-pong FBOs.  This is a last-resort recovery — the GPU guards should
+//      normally prevent the state ever reaching this check.
+//
+// Why both?
+//   - GPU guards are cheap (per-fragment, no sync) but limited to the shaders
+//     that include them.  A NaN could theoretically enter via a shader without
+//     a guard (e.g. body-force shader with extreme mic amplitude).
+//   - CPU readPixels is expensive (GPU sync) but is only called every 60 frames
+//     and samples just 4 texels (16 floats) — negligible bandwidth.
+
+/** How many frames between CPU-side NaN checks. 60 ≈ 1 s at 60 fps. */
+const NAN_CHECK_INTERVAL = 60;
+
+/**
+ * Velocity magnitude threshold for CPU-side blow-up detection.
+ * Equilibrium velocity at 4× speed ≈ 1.76 grid-cells/step.
+ * Any component > 200 indicates numerical blow-up, not ordinary fast flow.
+ */
+const VEL_BLOW_UP_THRESHOLD = 200.0;
+
 /**
  * Timestep scalar (simulation time units / frame).
  * Sub-AC 3a: DT=1.0 gives visible fluid drift at ~0.001 UV/frame.
@@ -127,55 +178,253 @@ const PRESSURE_ITERATIONS = IS_MOBILE_DEVICE ? 15 : 30;
  */
 const DT = 1.0;
 
-/**
- * Velocity dissipation — thick-gas momentum retention.
- * Sub-AC 3a: 0.995 → 74% momentum after 1 s at 60 fps.
- */
-const VEL_DISSIPATION = 0.995;
+// ─── Sub-AC 2b-iii-A: Safe Timestep Bounds for Aesthetic Mode 1 ──────────────
+//
+// Aesthetic mode 1 = Jupiter-storm / horizontal banding regime.
+//
+// UPPER BOUND — vorticity confinement (explicit Euler) stability:
+//   Confinement shader applies: vel += ε · ω · (N.y, -N.x) · dt
+//   At peak shear-layer vorticity |ω|_peak ≈ 1.5 (band boundaries, ε=0.38),
+//   the velocity increment per step is: |f| = ε · |ω|_peak · dt = 0.57 · dt.
+//   For the velocity field to remain bounded, |f| must stay < 1 grid-cell/step:
+//     dt < 1 / (CONFINEMENT_EPSILON · |ω|_peak) = 1 / (0.38 · 1.5) ≈ 1.754.
+//   Safety margin 0.80 applied:
+//     DT_MAX_FACTOR = 0.80 / 1.5   (margin × inverse peak-|ω| estimate)
+//     DT_MAX = DT_MAX_FACTOR / CONFINEMENT_EPSILON ≈ 1.40 at ε=0.38.
+//
+//   Background: semi-Lagrangian advection and implicit Jacobi pressure/viscosity
+//   solvers are unconditionally stable for any dt > 0; only the explicit confinement
+//   force introduces a practical upper bound. Viscosity diffusion Jacobi has
+//   α = 1/(ν·dt) > 0 for any finite dt — no lower bound from viscosity.
+//
+// LOWER BOUND — grid-resolution floor:
+//   Minimum dt such that a unit-velocity fluid parcel moves ≥ DT_MIN_GRID_FACTOR
+//   grid cells per step.  Below DT_MIN, body forces and anchor site impulses
+//   produce sub-texel displacements invisible at the simulation resolution.
+//   Computed per-frame: DT_MIN_GRID_FACTOR / max(simW, simH).
+//   An absolute floor DT_MIN_ABS = 0.05 prevents effectively-frozen simulation
+//   at any grid size (even 192×192 mobile: 2/192 ≈ 0.010 < 0.05).
+
+/** Numerator for DT_MAX: 0.80 safety margin ÷ |ω|_peak=1.5. */
+const DT_MAX_FACTOR = 0.80 / 1.5;
+
+/** Grid-cells of displacement at unit velocity that define DT_MIN per frame. */
+const DT_MIN_GRID_FACTOR = 2.0;
+
+/** Absolute DT lower bound — prevents sub-texel freeze at any grid resolution. */
+const DT_MIN_ABS = 0.05;
+
+// ─── Sub-AC 2b-iii-B: Safe Timestep Bounds for Aesthetic Mode 2 ──────────────
+//
+// Aesthetic mode 2 = Lava-lamp / buoyancy-driven blob regime.
+//   Parameters: ε=0.18 (confinement), ν=2.5e-4 (viscosity), buoyancy=1.2.
+//
+// TWO EXPLICIT FORCES must be analysed for upper-bound stability:
+//
+// (A) VORTICITY CONFINEMENT (explicit Euler):
+//   Confinement: vel += ε · ω · (N.y, -N.x) · dt
+//   Peak shear vorticity in lava-lamp regime ≈ 1.5 (same estimate as mode 1;
+//   blob-boundary shear is comparable to band-boundary shear).
+//   dt_max_conf = 0.80 / (ε · |ω|_peak) = 0.80 / (0.18 · 1.5) = 2.963.
+//
+// (B) BUOYANCY FORCE (explicit Euler):
+//   Buoyancy applies a vertical body force each frame:
+//     vel.y += buoyancy · (warmDye - coolDye) · dt
+//   Maximum dye differential: Δρ_max ≈ 1.0 (fully saturated dye channels).
+//   Velocity increment magnitude: |f_buoy| = buoyancy · Δρ_max · dt = 1.2 · dt.
+//   For stability |f_buoy| < 1 grid-cell/step:
+//     dt < 1 / buoyancy = 1 / 1.2 ≈ 0.833.
+//   Safety margin 0.80 applied:
+//     dt_max_buoy = 0.80 / buoyancy = 0.80 / 1.2 ≈ 0.667.
+//
+// The tighter bound governs: min(2.963, 0.667) = 0.667.
+// This is BELOW DT=1.0 — mode 2 requires a stricter clamp than mode 1.
+//
+// LOWER BOUND — same grid-resolution floor as mode 1:
+//   DT_MIN_GRID_FACTOR / max(simW, simH), floored at DT_MIN_ABS=0.05.
+//
+// VISCOSITY JACOBI STABILITY (implicit solver):
+//   α = 1/(ν·dt) = 1/(2.5e-4 · 0.667) = 5998 >> 4 → unconditionally convergent.
+//   Jacobi diffusion remains stable at any dt > 0; no upper bound from viscosity.
 
 /**
- * Dye dissipation — food-colouring-in-glycerin persistence.
- * Sub-AC 3a: 0.9992 → 72% dye remaining after 7 s at 60 fps.
+ * Vorticity confinement strength for aesthetic mode 2 (lava-lamp regime).
+ * ε=0.18 → gentle blob rotation; weaker than Jupiter mode 1 (ε=0.38).
  */
-const DYE_DISSIPATION = 0.9992;
+const M2_CONFINEMENT_EPSILON = 0.18;
 
 /**
- * Vorticity confinement strength.
- * Sub-AC 3a: 0.5 sustains Great Red Spot–scale eddies without instability.
+ * Buoyancy force coefficient for aesthetic mode 2 (lava-lamp regime).
+ * 1.2 → warm dye rises, cool dye sinks at ≈1.2 grid-cells/step per dye unit.
  */
-const CONFINEMENT_EPSILON = 0.5;
+const M2_BUOYANCY = 1.2;
+
+/**
+ * Upper bound for dt under mode 2 buoyancy force stability constraint.
+ *
+ * Derived: safety_margin / max_buoyancy_force_magnitude
+ *   = 0.80 / (M2_BUOYANCY · Δρ_max)
+ *   = 0.80 / (1.2 · 1.0)
+ *   ≈ 0.667
+ *
+ * This is the tighter of the two mode-2 upper bounds (confinement gives 2.963).
+ * Enforced in renderFrame to prevent buoyancy-driven velocity blow-up.
+ */
+const M2_DT_MAX_BUOYANCY = 0.80 / M2_BUOYANCY; // ≈ 0.667
+
+/**
+ * Upper bound for dt under mode 2 confinement force stability constraint.
+ *
+ * Derived: DT_MAX_FACTOR / M2_CONFINEMENT_EPSILON
+ *   = (0.80/1.5) / 0.18
+ *   ≈ 2.963
+ *
+ * Looser than the buoyancy bound; not the limiting constraint for mode 2.
+ * Documented here for completeness and to mirror the mode-1 pattern.
+ */
+const M2_DT_MAX_CONFINEMENT = DT_MAX_FACTOR / M2_CONFINEMENT_EPSILON; // ≈ 2.963
+
+/**
+ * Effective dt upper bound for aesthetic mode 2 — the minimum of the two
+ * explicit-force stability bounds (buoyancy dominates over confinement).
+ *
+ *   M2_DT_MAX = min(M2_DT_MAX_BUOYANCY, M2_DT_MAX_CONFINEMENT)
+ *             = min(0.667, 2.963)
+ *             = 0.667
+ *
+ * Applied in renderFrame when AESTHETIC_MODE === 2.
+ */
+const M2_DT_MAX = Math.min(M2_DT_MAX_BUOYANCY, M2_DT_MAX_CONFINEMENT); // ≈ 0.667
+
+/**
+ * Active aesthetic mode index.
+ *
+ *   1 = Jupiter-storm / horizontal banding (current default)
+ *       dt_max ≈ 1.40  (confinement-limited, ε=0.38)
+ *   2 = Lava-lamp / buoyancy-driven blobs
+ *       dt_max ≈ 0.667 (buoyancy-limited, β=1.2)
+ *
+ * Changing this constant switches the timestep clamp applied in renderFrame.
+ * When mode 2 shader parameters (buoyancy, reduced ε) are activated, set to 2.
+ */
+const AESTHETIC_MODE: 1 | 2 = 1;
+
+/**
+ * Velocity dissipation — Jupiter-band momentum retention.
+ *
+ * Sub-AC 2b-ii: 0.9975 → ~86% momentum after 1 s at 60 fps.
+ * Increased from 0.997 so zonal jets coast horizontally across full screen
+ * without stalling mid-band. Jupiter's atmospheric winds persist for years;
+ * longer momentum retention creates the characteristic steady banding look.
+ *
+ * At 60 fps: 0.9975^60 ≈ 0.861 → 74% after 2 s → 64% after 3 s.
+ * Equilibrium velocity = BODY_FORCE_SCALE / (1 - 0.9975) = 0.0011 / 0.0025 = 0.44 cells/step.
+ */
+const VEL_DISSIPATION = 0.9975;
+
+/**
+ * Dye dissipation — lava-lamp blob visibility persistence.
+ *
+ * Sub-AC 2b-i: 0.9995 → 81% dye remaining after 7 s at 60 fps.
+ * Increased from 0.9992 (72%) so rising blobs stay brightly visible
+ * throughout their full ascent/descent cycle rather than fading mid-rise.
+ *
+ * At 60 fps: 0.9995^420 ≈ 0.81 → blob colour persists ~10 s at half-brightness.
+ */
+const DYE_DISSIPATION = 0.9995;
+
+/**
+ * Vorticity confinement strength (ε).
+ *
+ * Sub-AC 2b-ii: 0.38 — increased from 0.18 for Jupiter-storm vortex retention.
+ *
+ * Physical effect: confinement amplifies curl in the velocity field, counteracting
+ * numerical dissipation that erodes vortex structures each frame.
+ * At ε=0.38, shear-layer vortices at band boundaries are actively maintained —
+ * analogous to Jupiter's long-lived cyclonic/anticyclonic ovals that persist for
+ * months between the stable zonal jets.
+ *
+ * The horizontal banding (from near-zonal Mode 0 and strong ANCHOR_FORCES) naturally
+ * limits confinement amplification to band-scale features rather than grid noise,
+ * because large-scale shear dominates the curl field at this ε value.
+ *
+ * Calibration rationale (Jupiter-storm regime):
+ *   ε < 0.10 : vortices decay too fast — fluid becomes laminar, bands slide past
+ *   ε = 0.18 : gentle blob rotation — lava-lamp regime (previous value)
+ *   ε = 0.38 : stable band-boundary vortices; GRS-scale eddies retained ← TARGET
+ *   ε = 0.55 : aggressive; may cause vortex–vortex merging and instability
+ */
+const CONFINEMENT_EPSILON = 0.38;
 
 /**
  * Body force amplitude. Equilibrium velocity = SCALE / (1 - VEL_DISSIPATION).
- * 0.0008 / 0.005 = 0.16 grid-cells/step — visible drift, gentle enough for interaction.
+ * Sub-AC 2b-ii: 0.0011 / 0.0025 = 0.44 grid-cells/step — strong horizontal band forcing.
+ * Increased from 0.0008 to produce clearly differentiated shear layers between latitude bands.
+ * The near-zonal Mode 0 stream function ensures this force creates horizontal band structure
+ * rather than isotropic turbulence.
  */
-const BODY_FORCE_SCALE = 0.0008;
+const BODY_FORCE_SCALE = 0.0011;
 
 /** Spatial frequency of stream-function body force. 2π = one full wave per UV unit. */
 const BODY_FORCE_FREQ = 6.2832;
 
-// ─── Sub-AC 3.2: Viscous Diffusion Parameters ────────────────────────────────
+// ─── Sub-AC 2a: Macro Drift Parameters ───────────────────────────────────────
+//
+// Macro drift injects slow, large-scale sweeping flow each frame.
+// Equilibrium peak speed = MACRO_DRIFT_SCALE / (1 − VEL_DISSIPATION)
+//                        = 0.00025 / 0.005 = 0.05 grid-cells/step.
+// This is ~30% of body force equilibrium (0.16) — visible sweeping that
+// complements rather than overwhelms the smaller-scale body forces.
+//
+// On mobile the scale is reduced slightly to stay within the coarser grid.
+
+/**
+ * Amplitude multiplier for macro drift force.
+ * Scales all three drift components (zonal, meridional, global rotation).
+ */
+const MACRO_DRIFT_SCALE = IS_MOBILE_DEVICE ? 0.00018 : 0.00025;
+
+// ─── Sub-AC 2b-i / 3.2: Viscous Diffusion Parameters ────────────────────────
 //
 // Solves (I − ν·dt·∇²) u_new = u_old via Jacobi relaxation.
-// At ν = 1e-4, α = 1/(ν·dt) = 10000, so each iterate barely deviates from
-// the source — large-scale vortices are preserved while grid-scale noise is damped.
+//
+// Sub-AC 2b-i lava-lamp calibration:
+//   ν = 2.5e-4 → α = 1/(ν·dt) = 4000.  Still very large (α >> 4), so the
+//   Jacobi iterate barely deviates from the source — large-scale blobs are
+//   preserved intact.  The slight increase from 1e-4 provides just enough
+//   sub-grid damping to prevent micro-turbulence at blob boundaries, which
+//   was the main source of premature breakup at ν = 1e-4.
+//
+//   Physical analogy: lava-lamp wax is slightly viscous relative to the
+//   carrier fluid.  ν ≈ 2.5e-4 is closer to that wax-in-oil regime than
+//   the previous near-zero value.
 //
 // Set VISCOSITY = 0 to disable diffusion entirely (inviscid, no GPU cost).
 
 /**
  * Kinematic viscosity ν for velocity diffusion.
  *
- * Nearly inviscid thick gas — barely smooths the field but removes aliasing noise.
- *   0     = inviscid; skip entirely (best performance, no diffusion stage)
- *   1e-4  = thick gas; removes sub-pixel noise without damping vortex structures
- *   1e-3  = moderately viscous; visible diffusion of sharp velocity gradients
+ * Sub-AC 2b-ii: 8e-5 — gas-giant inviscid regime (down from lava-lamp 2.5e-4).
+ * Jupiter's atmosphere has extremely low viscosity; adjacent bands slide past each
+ * other with sharp, long-lived velocity gradients. Higher viscosity diffused these
+ * sharp shear layers into the sluggish blob boundaries needed for lava-lamp, but
+ * that conflicts with the Jupiter banding target where sharpness is the key feature.
+ *
+ * At ν = 8e-5: α = 1/(8e-5·1.0) = 12500 >> 4 → diffusion solver converges in 2–3
+ * iterations. Diffusion effect is nearly imperceptible — it only removes sub-pixel
+ * grid-scale noise (aliasing) without damping the large-scale shear structures.
+ *
+ *   0      = inviscid; skip entirely (best performance, no diffusion stage)
+ *   8e-5   = gas-giant; shear layers stay sharp ← TARGET (Jupiter banding)
+ *   2.5e-4 = lava-lamp; damps micro-turbulence (previous value)
+ *   1e-3   = moderately viscous; visible diffusion of sharp gradients
  */
-const VISCOSITY = 1e-4;
+const VISCOSITY = 8e-5;
 
 /**
  * Number of Jacobi iterations for the viscous diffusion solver (Sub-AC 3.2).
  *
- * At VISCOSITY = 1e-4: α = 10000 >> 4 → convergence is extremely fast.
+ * At VISCOSITY = 2.5e-4: α = 4000 >> 4 → convergence is still extremely fast.
  * Even 5 iterations gives < 0.1% residual error at this low viscosity.
  * 20 gives near-exact solution with negligible extra cost.
  *
@@ -202,30 +451,47 @@ const DIFFUSION_ITERATIONS = IS_MOBILE_DEVICE ? 10 : 20;
 // Force direction includes a small meridional (y) component to seed lateral mixing.
 
 /** UV centres of the 6 injection sites. Flat [x0,y0, x1,y1, ...] for gl.uniform2fv. */
-const ANCHOR_POSITIONS = new Float32Array([
-  0.50, 0.88,   // 0 — north polar cap        (centre-x, near-top)
-  0.22, 0.73,   // 1 — north temperate jet     (left-of-centre)
-  0.74, 0.61,   // 2 — north subtropical       (right-of-centre)
-  0.45, 0.50,   // 3 — equatorial zone          (slightly left)
-  0.64, 0.37,   // 4 — south subtropical        (right)
-  0.32, 0.15,   // 5 — south temperate/polar    (left)
-]);
+/** Randomised anchor positions — unique layout every page load. */
+const ANCHOR_POSITIONS: Float32Array = (() => {
+  // 6 latitude bands (north→south); x is fully random in [0.08, 0.92]
+  const baseY = [0.88, 0.73, 0.61, 0.50, 0.37, 0.15];
+  const out: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const x = 0.08 + Math.random() * 0.84;
+    const y = baseY[i] + (Math.random() - 0.5) * 0.08;
+    out.push(x, y);
+  }
+  return new Float32Array(out);
+})();
 
 /**
  * Force vectors for the 6 injection sites.
  * Units: grid-cells / step at the Gaussian centre (before u_anchorScale).
- * Mostly zonal (east-west) with a small meridional (north-south) component
- * to seed differential shear and eddy formation between bands.
+ *
+ * Sub-AC 2b-ii: Forces are now strongly zonal (east-west), with meridional
+ * components reduced to ≤3% of zonal magnitude. This produces clean horizontal
+ * shear layers between adjacent bands — the Jupiter banding signature.
+ *
+ * Meridional components are kept non-zero (rather than exactly zero) to seed
+ * Kelvin-Helmholtz roll-up at band boundaries, which forms the stable vortices.
+ * A purely zonal field cannot spontaneously create vortices; the tiny meridional
+ * perturbation allows shear instability to develop into persistent eddies.
+ *
  * Flat [fx0,fy0, fx1,fy1, ...] for gl.uniform2fv.
  */
-const ANCHOR_FORCES = new Float32Array([
-  -0.80,  0.05,   // 0 — north polar:       westward with slight poleward drift
-   1.00,  0.12,   // 1 — north temperate:   eastward jet + slight equatorward tilt
-  -0.70, -0.18,   // 2 — north subtropical: westward return, slight equatorward
-   1.40,  0.00,   // 3 — equatorial:        strong eastward superrotation
-  -0.70,  0.18,   // 4 — south subtropical: mirrors zone 2 (flipped meridional)
-   0.90, -0.10,   // 5 — south polar:       eastward with slight poleward drift
-]);
+/** Randomised anchor forces — alternating east/west with varied magnitudes per load. */
+const ANCHOR_FORCES: Float32Array = (() => {
+  const out: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    // Alternate base direction then randomly flip ~40% of sites
+    const baseDir = i % 2 === 0 ? -1 : 1;
+    const dir = Math.random() < 0.4 ? -baseDir : baseDir;
+    const mag = 0.65 + Math.random() * 1.20;   // [0.65, 1.85]
+    const meridional = (Math.random() - 0.5) * 0.08;
+    out.push(dir * mag, meridional);
+  }
+  return new Float32Array(out);
+})();
 
 /**
  * Gaussian radius of each injection site in UV units.
@@ -236,12 +502,17 @@ const ANCHOR_RADIUS = 0.13;
 
 /**
  * Global scale for anchor site impulses (multiplies all ANCHOR_FORCES).
- * Chosen ~0.5× BODY_FORCE_SCALE so anchor sites are a persistent background
- * stirrer without overwhelming the stream-function body force.
- * Equilibrium contribution per site ≈ scale × force_mag / (1 - VEL_DISSIPATION)
- *   = 0.00035 × 1.0 / 0.005 = 0.07 grid-cells/step peak at site centre.
+ *
+ * Sub-AC 2b-ii: 0.00048 (up from 0.00035) — stronger zonal jets create clear
+ * shear layers between latitude bands. The near-zero meridional components ensure
+ * this additional force stays horizontal rather than driving vertical convection.
+ *
+ * Equilibrium contribution at equatorial site (force_mag = 1.65):
+ *   = 0.00048 × 1.65 / 0.0025 = 0.317 grid-cells/step peak at site centre.
+ * Combined with body force equilibrium (0.44), total zonal speed ≈ 0.75 cells/step
+ * at equatorial band — produces visible east-west streaming motion.
  */
-const ANCHOR_SCALE = 0.00035;
+const ANCHOR_SCALE = 0.00048;
 
 // ─── Sub-AC 3b: Dye Injection Parameters ─────────────────────────────────────
 //
@@ -284,6 +555,54 @@ const USER_DYE_RADIUS = 0.065;
  * 0.78 → strongly saturated core; colour immediately visible on first touch.
  */
 const USER_DYE_STRENGTH = 0.78;
+
+// ─── Sub-AC 6a: Permanent fluid injection ────────────────────────────────────
+//
+// When left-click is held (even without movement), continuously inject a small
+// upward velocity impulse at the cursor position — no cap on amount.
+//
+// Physical analogy: a dye injector nozzle pressed against a glass of glycerin
+// and slowly releasing fluid upward.  The user sees a fountain/rising jet from
+// wherever they click-hold, with no throttle on how long it can flow.
+//
+// Implementation:
+//   The existing Stage 3 force already handles drag-velocity injection via the
+//   pointer delta (ptr.dx, ptr.dy).  We ADD a constant upward component on top
+//   so the force is never zero while the button is held.
+//
+//   STATIC_INJECT_FORCE is chosen ~0.07 UV/step — visible fountain that does
+//   not overwhelm the drag-velocity signal when the user is also dragging.
+//   At 60 fps this adds 0.07 / (1 − VEL_DISSIPATION) ≈ 14 grid-cells/step
+//   equilibrium velocity at the injection point — a clear, smooth rising jet.
+
+/** Constant upward velocity impulse per frame while left button is held. */
+const STATIC_INJECT_FORCE = 0.07;
+
+/**
+ * Gaussian radius for the radial velocity injection burst (Sub-AC 6c-i).
+ * 0.035 UV ≈ half the user dye radius (0.065) — spreads velocity slightly wider
+ * than the dye blob but stays localised to the injection region.
+ * At 2× this radius (~0.07 UV) the radial contribution drops to <4% of peak.
+ */
+const RADIAL_INJECT_RADIUS = 0.035;
+
+/**
+ * Gaussian radius for the radial velocity suction burst (Sub-AC 6c-ii).
+ * 0.08 UV matches the erase brush radius — suction field covers the same
+ * spatial extent as the velocity damping and dye erase, so fluid is pulled
+ * inward from across the entire removal region rather than just the core.
+ * At 2× this radius (~0.16 UV) the inward contribution drops to <4% of peak.
+ */
+const RADIAL_SUCK_RADIUS = 0.08;
+
+/**
+ * Peak inward velocity magnitude for the suction burst (Sub-AC 6c-ii).
+ * 0.05 UV/step — visible convergence that draws nearby fluid toward the
+ * removal point without overwhelming the body-force equilibrium (~0.44 cells/step).
+ * Kept smaller than STATIC_INJECT_FORCE (0.07) so suction is a gentle pull
+ * rather than a violent vortex, matching the physical feel of a slow drain.
+ */
+const STATIC_SUCK_FORCE = 0.05;
 
 /**
  * Dye colors for the 6 anchor injection sites.
@@ -335,12 +654,12 @@ const USER_DYE_COLOR: [number, number, number] = [0.90, 0.55, 0.14];
  *              → range [40%, 100%] of peak, never silent
  */
 const ANCHOR_AMPLITUDES = new Float32Array([
-  0.65,  // 0 — north polar cap:       weaker, stable polar vortex
-  1.00,  // 1 — north temperate jet:   full jet amplitude
-  0.85,  // 2 — north subtropical:     return flow
-  1.50,  // 3 — equatorial zone:       strongest (Jupiter superrotation)
-  0.85,  // 4 — south subtropical:     mirrors zone 2
-  0.70,  // 5 — south temperate/polar: slightly weaker than north
+  0.65,  // 0 — north polar cap:       stable polar vortex, steady westward flow
+  1.10,  // 1 — north temperate jet:   strong eastward jet (N. equatorial belt boundary)
+  0.90,  // 2 — north subtropical:     strong return flow creates shear with zone above
+  1.70,  // 3 — equatorial zone:       dominant superrotation — drives primary shear layers
+  0.90,  // 4 — south subtropical:     mirrors zone 2 — shear south of equatorial band
+  0.75,  // 5 — south temperate/polar: slightly weaker; south polar asymmetry
 ]);
 
 /**
@@ -386,6 +705,7 @@ const ANCHOR_PHASES = new Float32Array([
 /**
  * Pipeline order each frame:
  *  1. advectVel     — semi-Lagrangian velocity advection
+ *  1b. macroDrift   — Sub-AC 2a: slow large-scale sweeping flow (zonal + meridional + global)
  *  2. bodyForce     — divergence-free stream-function force (always-on autonomous driver)
  *  3. anchorSites   — Sub-AC 2b-iii-A: 6 localised Gaussian impulse injection sites
  *  4. addForces     — user Gaussian splat (pointer active only)
@@ -399,6 +719,11 @@ const ANCHOR_PHASES = new Float32Array([
  */
 interface FluidPrograms {
   advectVel: WebGLProgram;
+  /**
+   * Sub-AC 2a: Macro drift — slow large-scale sweeping velocity field.
+   * Injects divergence-free zonal/meridional/global drift each frame.
+   */
+  macroDrift: WebGLProgram;
   bodyForce: WebGLProgram;
   anchorSites: WebGLProgram;
   addForces: WebGLProgram;
@@ -420,6 +745,24 @@ interface FluidPrograms {
    * Maintains continuous Jupiter-band colored blobs at atmospheric zone positions.
    */
   dyeBandInject: WebGLProgram;
+  /**
+   * Sub-AC 6b: Gaussian velocity damping at erase cursor.
+   * Called each frame while right-click is held to zero fluid momentum in region.
+   */
+  velDamp: WebGLProgram;
+  /**
+   * Sub-AC 6c-i: Outward radial velocity injection at left-click injection point.
+   * Applies radial velocity vectors pointing away from the injection center,
+   * weighted by a Gaussian falloff and scaled by the injection rate.
+   */
+  velRadialInject: WebGLProgram;
+  /**
+   * Sub-AC 6c-ii: Inward radial velocity suction at right-click removal point.
+   * Applies radial velocity vectors pointing toward the removal center,
+   * weighted by a Gaussian falloff and scaled by the removal rate.
+   * Paired with velDamp to create a physically plausible vacuum-sink effect.
+   */
+  velRadialSuck: WebGLProgram;
   display: WebGLProgram;
 }
 
@@ -437,6 +780,46 @@ const SINK_DURATION_FRAMES = 90;
 /** Radius of inward-force ring in UV units (20% of UV space). */
 const SINK_RADIUS = 0.20;
 
+// ─── Sub-AC 7a-ii: Short-tap injection constants ──────────────────────────────
+//
+// A "short tap" is any touch whose duration from touchstart to touchend is
+// strictly less than TAP_DURATION_THRESHOLD_MS (200 ms).  On detection the
+// render loop injects a burst of dye and outward radial velocity at the mapped
+// grid position for TAP_BURST_FRAMES frames (~8 frames ≈ 133 ms at 60 fps).
+//
+// Why 8 frames?  The burst should be clearly visible but not dominate the
+// simulation.  8 × 0.07 (STATIC_INJECT_FORCE) ≈ 0.56 velocity units — enough
+// to create a noticeable puff without permanently disrupting the flow field.
+
+/** Maximum touch-hold duration (ms) that is classified as a short tap. */
+const TAP_DURATION_THRESHOLD_MS = 200;
+
+/** Number of frames the tap injection burst lasts (~133 ms at 60 fps). */
+const TAP_BURST_FRAMES = 8;
+
+// ─── Sub-AC 7b: Long-press erase constants ────────────────────────────────────
+//
+// A "long press" is a touch that holds for >= LONG_PRESS_DURATION_MS without
+// moving more than LONG_PRESS_MOVE_THRESHOLD UV units.  On detection the erase
+// cursor (eraseRef) is activated at the held position — identical to the
+// right-click erase on desktop.  The timer is cancelled on any movement that
+// exceeds the threshold or on any touchend/touchcancel before the timer fires.
+//
+// 600 ms is the iOS / Android default long-press time for context menus.
+// Using the same value means the gesture feels native and predictable.
+// 0.035 UV threshold ≈ 3.5% of screen width — filters micro hand tremor
+// (~2–3 mm) without requiring the user to be perfectly still.
+
+/** Minimum hold duration (ms) to trigger a long-press erase. */
+const LONG_PRESS_DURATION_MS = 600;
+
+/**
+ * Maximum finger displacement (UV units) allowed during the hold window.
+ * Movements below this are ignored (hand tremor); above it cancels the timer.
+ * UV space is [0,1]², so 0.035 ≈ 3.5% of the shorter screen dimension.
+ */
+const LONG_PRESS_MOVE_THRESHOLD = 0.035;
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export function FluidScene() {
@@ -449,6 +832,27 @@ export function FluidScene() {
   const paletteRef = useRef<PaletteIndex>(getPaletteIndex());
   const fromPaletteRef = useRef<PaletteIndex>(getPaletteIndex());
   const paletteBlendRef = useRef<number>(1);
+
+  /**
+   * Macro drift speed index (AC-3).
+   * 0–4 mapping to DRIFT_SPEED_MULTIPLIERS (0.25×, 0.5×, 1×, 2×, 4×).
+   * Default = 2 (1.0× normal speed).
+   * F key → increase, S key → decrease.
+   */
+  const speedIndexRef = useRef<DriftSpeedIndex>(getDriftSpeedIndex());
+
+  /**
+   * Sub-AC 2b-iii-C: Frame counter for CPU-side NaN / blow-up detection.
+   * Incremented each frame; check fires every NAN_CHECK_INTERVAL frames.
+   * Stored as a ref to avoid triggering re-renders.
+   */
+  const nanFrameCounterRef = useRef<number>(0);
+
+  /**
+   * Sub-AC 2b-iii-C: Reusable 4-float buffer for readPixels NaN sampling.
+   * Allocated once at first check to avoid GC pressure in the render loop.
+   */
+  const nanPixelBufRef = useRef<Float32Array | null>(null);
 
   const pointerRef = useRef({
     active: false,
@@ -464,6 +868,23 @@ export function FluidScene() {
     x: 0.5,
     y: 0.5,
   });
+
+  /**
+   * Canvas element on which native touch listeners are registered.
+   * Stored so the unmount cleanup effect can remove them by reference.
+   */
+  const nativeTouchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  /**
+   * Stable refs to the native touch handler functions.
+   * Stored so addEventListener/removeEventListener use the exact same function
+   * object (required for removeEventListener to find and remove the listener).
+   */
+  const touchHandlersRef = useRef<{
+    start: (e: TouchEvent) => void;
+    move: (e: TouchEvent) => void;
+    end: (e: TouchEvent) => void;
+  } | null>(null);
 
   /**
    * Double-tap vacuum sink state.
@@ -482,6 +903,42 @@ export function FluidScene() {
   /** Position of last tap (for double-tap midpoint computation). */
   const lastTapPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
 
+  /**
+   * Sub-AC 7a-ii: Short-tap detection — stores the touchstart timestamp and
+   * UV position so onTouchEnd can measure duration and map the tap to the grid.
+   * Reset to null after each lift so stale data cannot trigger spurious injections.
+   */
+  const tapStartRef = useRef<{ time: number; x: number; y: number } | null>(null);
+
+  /**
+   * Sub-AC 7a-ii: Short-tap fluid injection burst state.
+   * When a short tap (< 200 ms) is detected, framesLeft is set to TAP_BURST_FRAMES
+   * and the render loop injects dye + radial velocity at (x, y) for that many frames,
+   * then clears active.  This gives a brief, physically visible injection without
+   * requiring the user to hold their finger on the screen.
+   */
+  const tapInjectRef = useRef<{
+    active: boolean;
+    x: number;
+    y: number;
+    framesLeft: number;
+  }>({ active: false, x: 0.5, y: 0.5, framesLeft: 0 });
+
+  /**
+   * Sub-AC 7b: Long-press detection timer.
+   * A setTimeout handle is stored here when the finger goes down.
+   * If the finger holds still for >= LONG_PRESS_DURATION_MS (600 ms) the callback
+   * fires and activates eraseRef (fluid removal) at the held UV position.
+   * The timer is cancelled (clearTimeout) on any touchmove that exceeds
+   * LONG_PRESS_MOVE_THRESHOLD (normalised UV distance) or on early touchend.
+   */
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * UV position where the long-press finger originally landed.
+   * Used to measure movement during the hold to cancel if finger drifts.
+   */
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
 
   const mic = useMicrophone();
 
@@ -508,7 +965,24 @@ export function FluidScene() {
       const simW = gpu.width;
       const simH = gpu.height;
 
-      const dt = DT;
+      // ── Sub-AC 2b-iii-A/B: Enforce safe timestep clamp per active aesthetic mode ──
+      //
+      // Mode 1 (Jupiter-storm): confinement-limited upper bound.
+      //   dtMax₁ = DT_MAX_FACTOR / CONFINEMENT_EPSILON ≈ 1.40  (ε=0.38, |ω|_peak=1.5)
+      //
+      // Mode 2 (Lava-lamp): buoyancy-limited upper bound (tighter than confinement).
+      //   dtMax₂ = M2_DT_MAX ≈ 0.667  (buoyancy=1.2, Δρ_max=1.0, safety=0.80)
+      //   Confinement bound for mode 2 = M2_DT_MAX_CONFINEMENT ≈ 2.963 (looser, not binding).
+      //
+      // Lower bound (both modes): grid-resolution floor prevents sub-texel freeze.
+      //   dtMin = max(DT_MIN_ABS=0.05, DT_MIN_GRID_FACTOR/max(simW,simH))
+      //   At 512-grid: max(0.05, 2/512)=0.05; at 192-grid: max(0.05, 2/192)=0.05.
+      const dtMaxSafe =
+        AESTHETIC_MODE === 2
+          ? M2_DT_MAX                                  // ≈ 0.667 — buoyancy-limited (Sub-AC 2b-iii-B)
+          : DT_MAX_FACTOR / CONFINEMENT_EPSILON;       // ≈ 1.40  — confinement-limited (Sub-AC 2b-iii-A)
+      const dtMinSafe = Math.max(DT_MIN_ABS, DT_MIN_GRID_FACTOR / Math.max(simW, simH));
+      const dt = Math.max(dtMinSafe, Math.min(dtMaxSafe, DT));
       const t = timestamp * 0.001;
       timeRef.current = t;
 
@@ -533,8 +1007,8 @@ export function FluidScene() {
       gl.viewport(0, 0, simW, simH);
 
       // ── Mic amplitude sampling ────────────────────────────────────────────
-      // Sample RMS amplitude from mic FFT data each frame (no re-renders).
-      // micAmplitudeRef.current ∈ [0, 1] where 1 = very loud.
+      // Use peak-bin amplitude instead of mean — far more sensitive to voice.
+      // micRms ∈ [0, 1] where 1 = any frequency bin at maximum.
       let micRms = 0;
       if (mic.stateRef.current === "granted" && mic.analyserRef.current) {
         const analyser = mic.analyserRef.current;
@@ -543,42 +1017,25 @@ export function FluidScene() {
         }
         analyser.getByteFrequencyData(micFftBuf.current);
         const buf = micFftBuf.current;
-        let sum = 0;
-        for (let k = 0; k < buf.length; k++) sum += buf[k];
-        micRms = (sum / buf.length) / 255;
+        // Peak across voice-range bins (roughly 85–4000 Hz out of ~22kHz Nyquist).
+        // At 44100 Hz sample rate, FFT size 256 → bin width ≈ 344 Hz.
+        // Voice fundamentals: bins 0–11; harmonics/consonants: 12–50.
+        let peak = 0;
+        const voiceEnd = Math.min(50, buf.length);
+        for (let k = 0; k < voiceEnd; k++) {
+          if (buf[k] > peak) peak = buf[k];
+        }
+        micRms = peak / 255;
         micAmplitudeRef.current = micRms;
 
-        // ── Spike detection: sudden loud burst → random turbulent splat ────
-        const prevRms = micPrevRmsRef.current;
-        const spike = micRms - prevRms;
-        if (spike > 0.18) {
-          // Loud spike: inject a random turbulent splat at a random position
-          const prog = programs.addForces;
-          const src = getReadTarget(velocity);
-          const dst = getWriteTarget(velocity);
-          gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-          gl.useProgram(prog);
-          const bindTexLocal = (name: string, tex: WebGLTexture, slot: number) => {
-            gl.activeTexture(gl.TEXTURE0 + slot);
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.uniform1i(gl.getUniformLocation(prog, name), slot);
-          };
-          bindTexLocal("u_velocity", src.texture, 0);
-          const rx = 0.1 + Math.random() * 0.8;
-          const ry = 0.1 + Math.random() * 0.8;
-          const angle = Math.random() * Math.PI * 2;
-          const mag = spike * 2.5;
-          gl.uniform2f(gl.getUniformLocation(prog, "u_splatPos"), rx, ry);
-          gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"), Math.cos(angle) * mag, Math.sin(angle) * mag);
-          gl.uniform1f(gl.getUniformLocation(prog, "u_splatRadius"), 0.015 + spike * 0.04);
-          gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"), 1.0);
-          gl.useProgram(prog);
-          gl.bindVertexArray(quad);
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-          gl.bindVertexArray(null);
-          swapPingPong(velocity);
-        }
-        micPrevRmsRef.current = micRms;
+        // Smooth the raw peak value so sudden transients don't cause jarring jumps.
+        // Time-constant: ~8 frames to rise, ~40 frames to fall (asymmetric envelope).
+        const prev = micPrevRmsRef.current;
+        const smoothed = micRms > prev
+          ? prev + (micRms - prev) * 0.12   // fast attack
+          : prev + (micRms - prev) * 0.025;  // slow release
+        micPrevRmsRef.current = smoothed;
+        micRms = smoothed;
       }
 
       // ── Stage 1: Advect velocity ──────────────────────────────────────────
@@ -599,6 +1056,29 @@ export function FluidScene() {
       }
 
 
+      // ── AC-3: Macro drift speed multiplier ───────────────────────────────
+      // Read the current speed multiplier from ref (updated by F/S keyboard handler).
+      // Applied to body force and anchor site scales to uniformly control drift tempo.
+      const driftMultiplier = DRIFT_SPEED_MULTIPLIERS[speedIndexRef.current];
+
+      // ── Stage 1b: Macro drift (Sub-AC 2a) ────────────────────────────────
+      // Injects slow large-scale sweeping flow — zonal jet stream variation,
+      // meridional circulation, and a slowly rotating global drift component.
+      // All three components are divergence-free by construction; pressure
+      // projection (Stage 8) reinforces incompressibility globally.
+      {
+        const prog = programs.macroDrift;
+        const src = getReadTarget(velocity);
+        const dst = getWriteTarget(velocity);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+        gl.useProgram(prog);
+        bindTex(prog, "u_velocity", src.texture, 0);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_time"), t);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_driftScale"), MACRO_DRIFT_SCALE * driftMultiplier);
+        drawQuad(prog);
+        swapPingPong(velocity);
+      }
+
       // ── Stage 2: Body force (autonomous, always-on) ───────────────────────
       // ∇×ψ(x,y,t) = exactly divergence-free. 4 stream-function modes drive
       // Jupiter banding, Great Red Spot vortex, secondary eddies, lava-lamp texture.
@@ -609,12 +1089,18 @@ export function FluidScene() {
         gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
         gl.useProgram(prog);
         bindTex(prog, "u_velocity", src.texture, 0);
-        // Scale body force by mic amplitude: quiet = baseline, loud = 3.5× forcing
-        const micForceScale = BODY_FORCE_SCALE * (1.0 + micRms * 2.5);
+        // micRms ∈ [0,1]; quiet ≈ 0, speech ≈ 0.3–0.6, loud ≈ 0.8+.
+        // Force scale rises 1×→7× so louder voice visibly accelerates all bands globally.
+        const micForceScale = BODY_FORCE_SCALE * driftMultiplier * (1.0 + micRms * 6.0);
         gl.uniform1f(gl.getUniformLocation(prog, "u_time"), t);
         gl.uniform1f(gl.getUniformLocation(prog, "u_forceScale"), micForceScale);
         gl.uniform1f(gl.getUniformLocation(prog, "u_forceFreq"), BODY_FORCE_FREQ);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_noiseMix"), 0.4);
+        // u_noiseMix: blends smooth sinusoidal banding (0.0) → chaotic noise curl (1.0).
+        // At silence: 0.12 (clean Jupiter bands with organic micro-texture).
+        // At peak voice: 0.85 (full turbulent chaos across the entire display).
+        // micRms ∈ [0,1]; typical speech sits around 0.3–0.6 → noiseMix ≈ 0.47–0.61.
+        const noiseMix = 0.12 + micRms * 0.73;
+        gl.uniform1f(gl.getUniformLocation(prog, "u_noiseMix"), noiseMix);
         drawQuad(prog);
         swapPingPong(velocity);
       }
@@ -638,7 +1124,8 @@ export function FluidScene() {
         gl.uniform2fv(gl.getUniformLocation(prog, "u_anchorPos"),   ANCHOR_POSITIONS);
         gl.uniform2fv(gl.getUniformLocation(prog, "u_anchorForce"), ANCHOR_FORCES);
         gl.uniform1f(gl.getUniformLocation(prog, "u_anchorRadius"), ANCHOR_RADIUS);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_anchorScale"),  ANCHOR_SCALE);
+        // AC-3: Scale anchor impulses by drift speed multiplier
+        gl.uniform1f(gl.getUniformLocation(prog, "u_anchorScale"),  ANCHOR_SCALE * driftMultiplier);
         // Sub-AC 2b-iii-B: per-site time-varying calibration uniforms
         gl.uniform1f(gl.getUniformLocation(prog, "u_time"),           t);
         gl.uniform1fv(gl.getUniformLocation(prog, "u_anchorAmp"),   ANCHOR_AMPLITUDES);
@@ -649,7 +1136,10 @@ export function FluidScene() {
       }
 
       // ── Stage 3: User splat force (pointer only) ──────────────────────────
-      // Sub-AC 3a: splatRadius=0.025 (broad gas touch), 0.3× delta scale.
+      // Sub-AC 3a:  splatRadius=0.025 (broad gas touch), 0.3× delta scale.
+      // Sub-AC 6a:  STATIC_INJECT_FORCE adds a constant upward impulse each
+      //             frame while the left button is held — so fluid is injected
+      //             continuously even when the cursor is stationary.  No cap.
       {
         const prog = programs.addForces;
         const src = getReadTarget(velocity);
@@ -660,8 +1150,12 @@ export function FluidScene() {
 
         const ptr = pointerRef.current;
         if (ptr.active) {
+          // Movement-based drag force (existing) + constant upward injection (6a).
+          // The static component ensures non-zero injection even when held still.
+          const fx = ptr.dx * 0.3;
+          const fy = ptr.dy * 0.3 + STATIC_INJECT_FORCE;
           gl.uniform2f(gl.getUniformLocation(prog, "u_splatPos"), ptr.x, ptr.y);
-          gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"), ptr.dx * 0.3, ptr.dy * 0.3);
+          gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"), fx, fy);
           gl.uniform1f(gl.getUniformLocation(prog, "u_splatRadius"), 0.025);
           gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"), 1.0);
         } else {
@@ -672,6 +1166,36 @@ export function FluidScene() {
         }
         drawQuad(prog);
         swapPingPong(velocity);
+      }
+
+      // ── Stage 3b: Radial velocity injection (Sub-AC 6c-i) ───────────────────
+      // When left-click is held, apply outward radial velocity vectors around the
+      // injection point.  Each fragment receives a force pointing away from the
+      // injection center, scaled by a Gaussian falloff and the injection rate.
+      //
+      // Magnitude = STATIC_INJECT_FORCE — same constant that drives the upward
+      // impulse in Stage 3, so radial spread and upward lift scale together.
+      // RADIAL_INJECT_RADIUS = 0.035 UV — slightly tighter than the dye blob
+      // (0.065 UV) so the velocity burst feels centred on the visible dye spot.
+      //
+      // Physical effect: creates a diverging pressure wave from the injection point
+      // that pushes surrounding fluid outward in all directions, producing a
+      // realistic "fountain" spreading pattern around the user's injection site.
+      {
+        const ptr = pointerRef.current;
+        if (ptr.active) {
+          const prog = programs.velRadialInject;
+          const velSrc = getReadTarget(velocity);
+          const velDst = getWriteTarget(velocity);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+          gl.useProgram(prog);
+          bindTex(prog, "u_velocity", velSrc.texture, 0);
+          gl.uniform2f(gl.getUniformLocation(prog, "u_center"),    ptr.x, ptr.y);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),    RADIAL_INJECT_RADIUS);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_magnitude"), STATIC_INJECT_FORCE);
+          drawQuad(prog);
+          swapPingPong(velocity);
+        }
       }
 
       // ── Stage 4: Vorticity (curl) computation ─────────────────────────────
@@ -747,6 +1271,91 @@ export function FluidScene() {
           gl.uniform1f(gl.getUniformLocation(prog, "u_rBeta"), rBeta); // 1/(4+α)   — configurable norm
           drawQuad(prog);
           swapPingPong(velocity);
+        }
+      }
+
+      // ── Stage 5.6: Injection / suction velocity adjustments (Sub-AC 6c-iii) ──
+      // Apply all velocity-modifying passes BEFORE divergence / pressure solve so
+      // the Poisson solver sees the fully-updated velocity field.  This ensures the
+      // pressure projection correctly compensates for the divergence introduced by
+      // fluid injection and removal, producing physically plausible fountain spread
+      // (injection) and sink convergence (suction/erase) rather than visible
+      // divergence artifacts that appear when these forces are applied post-solve.
+      //
+      // Order:
+      //   A — Erase velDamp       : zero momentum in erase region (right-click hold)
+      //   B — Erase velRadialSuck : inward radial suction around erase point
+      //   C — Sink splats         : double-tap vacuum, countdown managed here
+
+      // A+B: Velocity damp + radial suction when erase cursor is active
+      {
+        const erase = eraseRef.current;
+        if (erase.active) {
+          // Pass A: zero momentum in erase Gaussian region (velDamp)
+          {
+            const prog = programs.velDamp;
+            const velSrc = getReadTarget(velocity);
+            const velDst = getWriteTarget(velocity);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+            gl.useProgram(prog);
+            bindTex(prog, "u_velocity", velSrc.texture, 0);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_center"),   erase.x, erase.y);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),   0.08);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_strength"), 0.88);
+            drawQuad(prog);
+            swapPingPong(velocity);
+          }
+
+          // Pass B: inward radial suction (velRadialSuck)
+          {
+            const prog = programs.velRadialSuck;
+            const velSrc = getReadTarget(velocity);
+            const velDst = getWriteTarget(velocity);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+            gl.useProgram(prog);
+            bindTex(prog, "u_velocity", velSrc.texture, 0);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_center"),    erase.x, erase.y);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),    RADIAL_SUCK_RADIUS);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_magnitude"), STATIC_SUCK_FORCE);
+            drawQuad(prog);
+            swapPingPong(velocity);
+          }
+        }
+      }
+
+      // C: Double-tap vacuum sink velocity splats (countdown managed here)
+      {
+        const sink = sinkRef.current;
+        if (sink.active && sink.framesLeft > 0) {
+          sink.framesLeft -= 1;
+          if (sink.framesLeft <= 0) sink.active = false;
+
+          const prog = programs.addForces;
+          const sinkStrength = 0.15 * (sink.framesLeft / SINK_DURATION_FRAMES + 0.1);
+          // Inject 8 splats at ring positions, each pointing toward center
+          for (let ki = 0; ki < 8; ki++) {
+            const angle = (ki / 8) * Math.PI * 2;
+            const px = sink.x + SINK_RADIUS * Math.cos(angle);
+            const py = sink.y + SINK_RADIUS * Math.sin(angle);
+            // Direction: toward sink center
+            const fx = (sink.x - px) * sinkStrength;
+            const fy = (sink.y - py) * sinkStrength;
+
+            const velSrc = getReadTarget(velocity);
+            const velDst = getWriteTarget(velocity);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+            gl.useProgram(prog);
+            bindTex(prog, "u_velocity", velSrc.texture, 0);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_splatPos"), px, py);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"), fx, fy);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_splatRadius"), 0.04);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"), 1.0);
+            gl.useProgram(prog);
+            gl.bindVertexArray(quad);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            gl.bindVertexArray(null);
+            swapPingPong(velocity);
+          }
         }
       }
 
@@ -873,12 +1482,78 @@ export function FluidScene() {
         }
       }
 
-      // ── Stage 9d: Right-click / long-press erase ─────────────────────────
-      // Inject near-black dye at the erase cursor position.
-      // Uses dyeInject with color=vec3(0,0,0) and high strength to stamp out dye.
+      // ── Stage 9c-ii: Short-tap fluid injection burst (Sub-AC 7a-ii) ─────────
+      // Triggered when a touch lifts in < TAP_DURATION_THRESHOLD_MS (200 ms).
+      // onTouchEnd sets tapInjectRef.framesLeft = TAP_BURST_FRAMES; this block
+      // counts down and injects for that many frames, then clears active.
+      //
+      // Two passes per burst frame:
+      //   Pass A — Dye injection at tap UV position.  Radius × 1.5 wider than
+      //            drag strokes so a brief tap produces a visible colour puff.
+      //   Pass B — Outward radial velocity burst at same position.  Pushes
+      //            surrounding fluid away (fountain effect) that is physically
+      //            distinct from the drag-along injection.
+      //
+      // UV coordinates: tapInjectRef stores the initial contact UV already
+      // mapped from CSS pixels by onTouchStart (same mapping as pointer drag).
+      {
+        const tap = tapInjectRef.current;
+        if (tap.active && tap.framesLeft > 0) {
+          tap.framesLeft -= 1;
+          if (tap.framesLeft <= 0) tap.active = false;
+
+          // Pass A: inject dye puff at tap UV position
+          {
+            const prog = programs.dyeInject;
+            const dyeSrc = getReadTarget(dye);
+            const dyeDst = getWriteTarget(dye);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dyeDst.fbo);
+            gl.useProgram(prog);
+            bindTex(prog, "u_dye", dyeSrc.texture, 0);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_center"),   tap.x, tap.y);
+            // Position-mapped colour: same formula as drag injection (Stage 9c)
+            // so taps blend naturally with hand-drawn strokes in the same region.
+            const tapDyeR = 0.45 + tap.x * 0.50;
+            const tapDyeG = 0.25 + tap.y * 0.35;
+            const tapDyeB = 0.55 - tap.x * 0.45;
+            gl.uniform3f(gl.getUniformLocation(prog, "u_color"),    tapDyeR, tapDyeG, tapDyeB);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),   USER_DYE_RADIUS * 1.5);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_strength"), USER_DYE_STRENGTH);
+            drawQuad(prog);
+            swapPingPong(dye);
+          }
+
+          // Pass B: outward radial velocity burst centred on tap UV position
+          {
+            const prog = programs.velRadialInject;
+            const velSrc = getReadTarget(velocity);
+            const velDst = getWriteTarget(velocity);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+            gl.useProgram(prog);
+            bindTex(prog, "u_velocity", velSrc.texture, 0);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_center"),    tap.x, tap.y);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),    RADIAL_INJECT_RADIUS * 2.0);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_magnitude"), STATIC_INJECT_FORCE * 1.5);
+            drawQuad(prog);
+            swapPingPong(velocity);
+          }
+        }
+      }
+
+      // ── Stage 9d: Right-click / long-press erase (dye only) ─────────────
+      // Sub-AC 6b/6c-ii: Velocity modifications (velDamp + velRadialSuck) were
+      // moved to Stage 5.6 so they run before the pressure solve (Sub-AC 6c-iii).
+      // Only the dye stamp remains here — it operates on the dye buffer which is
+      // written after gradient subtraction, so post-solve placement is correct.
+      //
+      // Pass A — Dye stamp: inject near-black to zero color in erase region.
+      //
+      // erase.active stays true from pointerdown(button=2) → pointerup/leave,
+      // so this pass runs continuously for the full duration of the hold.
       {
         const erase = eraseRef.current;
         if (erase.active) {
+          // Pass A: stamp black dye to remove color
           const prog = programs.dyeInject;
           const dyeSrc = getReadTarget(dye);
           const dyeDst = getWriteTarget(dye);
@@ -894,41 +1569,73 @@ export function FluidScene() {
         }
       }
 
-      // ── Stage 9e: Double-tap vacuum sink ─────────────────────────────────
-      // Inject 8 inward-pointing velocity splats in a ring around the sink center.
-      // Creates a converging attractor effect — fluid spirals toward the tap point.
+      // (Stage 9e removed — double-tap vacuum sink velocity splats moved to Stage 5.6
+      //  so they apply before the pressure solve per Sub-AC 6c-iii.)
+
+      // ── Sub-AC 2b-iii-C: CPU-side NaN / blow-up detection ───────────────────
+      // Fires every NAN_CHECK_INTERVAL frames.  Reads 4 scattered pixels from the
+      // velocity FBO (16 floats total) to detect NaN, Inf, or extreme magnitudes.
+      // At 60 fps this adds one GPU→CPU readback per second — acceptable cost.
+      //
+      // Recovery: if blow-up detected, zero both velocity ping-pong FBOs using
+      // gl.clearBufferfv so the simulation continues from a clean (zero) state.
+      // This is a last-resort path; the GPU-side guards in CONFINEMENT_FRAG,
+      // ADVECT_VELOCITY_FRAG, and GRAD_SUBTRACT_FRAG should catch per-cell NaN
+      // before it can spread to the whole field.
       {
-        const sink = sinkRef.current;
-        if (sink.active && sink.framesLeft > 0) {
-          sink.framesLeft -= 1;
-          if (sink.framesLeft <= 0) sink.active = false;
+        nanFrameCounterRef.current += 1;
+        if (nanFrameCounterRef.current >= NAN_CHECK_INTERVAL) {
+          nanFrameCounterRef.current = 0;
 
-          const prog = programs.addForces;
-          const sinkStrength = 0.15 * (sink.framesLeft / SINK_DURATION_FRAMES + 0.1);
-          // Inject 8 splats at ring positions, each pointing toward center
-          for (let ki = 0; ki < 8; ki++) {
-            const angle = (ki / 8) * Math.PI * 2;
-            const px = sink.x + SINK_RADIUS * Math.cos(angle);
-            const py = sink.y + SINK_RADIUS * Math.sin(angle);
-            // Direction: toward sink center
-            const fx = (sink.x - px) * sinkStrength;
-            const fy = (sink.y - py) * sinkStrength;
-
-            const velSrc = getReadTarget(velocity);
-            const velDst = getWriteTarget(velocity);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
-            gl.useProgram(prog);
-            bindTex(prog, "u_velocity", velSrc.texture, 0);
-            gl.uniform2f(gl.getUniformLocation(prog, "u_splatPos"), px, py);
-            gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"), fx, fy);
-            gl.uniform1f(gl.getUniformLocation(prog, "u_splatRadius"), 0.04);
-            gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"), 1.0);
-            gl.useProgram(prog);
-            gl.bindVertexArray(quad);
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-            gl.bindVertexArray(null);
-            swapPingPong(velocity);
+          // Allocate the pixel buffer once and reuse it.
+          if (!nanPixelBufRef.current) {
+            nanPixelBufRef.current = new Float32Array(4 * 4); // 4 pixels × RGBA
           }
+          const pixBuf = nanPixelBufRef.current;
+
+          // Bind the velocity READ target FBO and sample 4 scattered pixels.
+          const velRead = getReadTarget(velocity);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, velRead.fbo);
+          gl.viewport(0, 0, simW, simH);
+
+          // Sample 4 positions: top-left, top-right, bottom-left, center
+          const sampleX = [1,          simW - 2, 1,          simW >> 1];
+          const sampleY = [simH - 2,   simH - 2, 1,          simH >> 1];
+          let blowUp = false;
+          for (let s = 0; s < 4 && !blowUp; s++) {
+            const pOff = s * 4; // offset into pixBuf
+            gl.readPixels(sampleX[s], sampleY[s], 1, 1, gl.RGBA, gl.FLOAT, pixBuf, pOff);
+            const vx = pixBuf[pOff];
+            const vy = pixBuf[pOff + 1];
+            if (!isFinite(vx) || !isFinite(vy) ||
+                Math.abs(vx) > VEL_BLOW_UP_THRESHOLD ||
+                Math.abs(vy) > VEL_BLOW_UP_THRESHOLD) {
+              blowUp = true;
+            }
+          }
+
+          // Restore viewport to simulation dimensions (changed by display stage below).
+          gl.viewport(0, 0, simW, simH);
+
+          if (blowUp) {
+            // Zero both velocity ping-pong buffers so the solver restarts cleanly.
+            // clearBufferfv works on RGBA32F FBOs (requires EXT_color_buffer_float,
+            // which is required for the simulation to run at all).
+            const clearZero = new Float32Array([0, 0, 0, 1]);
+            for (const tgt of velocity.targets) {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, tgt.fbo);
+              gl.clearBufferfv(gl.COLOR, 0, clearZero);
+            }
+            if (process.env.NODE_ENV !== "production") {
+              console.warn(
+                `[FluidSim] Velocity blow-up detected at speed index ${speedIndexRef.current}` +
+                ` (${DRIFT_SPEED_MULTIPLIERS[speedIndexRef.current]}×). Field reset to zero.`
+              );
+            }
+          }
+
+          // Unbind FBO — display stage binds null itself, but be explicit.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         }
       }
 
@@ -963,25 +1670,34 @@ export function FluidScene() {
       const gl = handle.gl;
       if (!gl) return;
 
-      const advectVelProg    = linkProgram(gl, VERT_SRC, ADVECT_VELOCITY_FRAG);
-      const bodyForceProg    = linkProgram(gl, VERT_SRC, BODY_FORCE_FRAG);
-      const anchorSitesProg  = linkProgram(gl, VERT_SRC, ANCHOR_SITES_FRAG);
-      const addForcesProg    = linkProgram(gl, VERT_SRC, ADD_FORCES_FRAG);
-      const vorticityProg    = linkProgram(gl, VERT_SRC, VORTICITY_FRAG);
-      const confinementProg  = linkProgram(gl, VERT_SRC, CONFINEMENT_FRAG);
+      const advectVelProg    = linkProgram(gl, VERT_SRC, ADVECT_VELOCITY_FRAG, "advectVel");
+      // Sub-AC 2a: Macro drift — slow large-scale sweeping flow field
+      const macroDriftProg   = linkProgram(gl, VERT_SRC, MACRO_DRIFT_FRAG, "macroDrift");
+      const bodyForceProg    = linkProgram(gl, VERT_SRC, BODY_FORCE_FRAG, "bodyForce");
+      const anchorSitesProg  = linkProgram(gl, VERT_SRC, ANCHOR_SITES_FRAG, "anchorSites");
+      const addForcesProg    = linkProgram(gl, VERT_SRC, ADD_FORCES_FRAG, "addForces");
+      const vorticityProg    = linkProgram(gl, VERT_SRC, VORTICITY_FRAG, "vorticity");
+      const confinementProg  = linkProgram(gl, VERT_SRC, CONFINEMENT_FRAG, "confinement");
       // Sub-AC 3.2: Viscous diffusion Jacobi solver
-      const diffuseVelProg   = linkProgram(gl, VERT_SRC, DIFFUSE_VELOCITY_FRAG);
-      const divergenceProg   = linkProgram(gl, VERT_SRC, DIVERGENCE_FRAG);
-      const pressureProg     = linkProgram(gl, VERT_SRC, PRESSURE_FRAG);
-      const gradSubtractProg = linkProgram(gl, VERT_SRC, GRAD_SUBTRACT_FRAG);
-      const advectDyeProg    = linkProgram(gl, VERT_SRC, ADVECT_DYE_FRAG);
+      const diffuseVelProg   = linkProgram(gl, VERT_SRC, DIFFUSE_VELOCITY_FRAG, "diffuseVel");
+      const divergenceProg   = linkProgram(gl, VERT_SRC, DIVERGENCE_FRAG, "divergence");
+      const pressureProg     = linkProgram(gl, VERT_SRC, PRESSURE_FRAG, "pressure");
+      const gradSubtractProg = linkProgram(gl, VERT_SRC, GRAD_SUBTRACT_FRAG, "gradSubtract");
+      const advectDyeProg    = linkProgram(gl, VERT_SRC, ADVECT_DYE_FRAG, "advectDye");
       // Sub-AC 3b: Dye injection programs for cloud-blob aesthetics
-      const dyeInjectProg     = linkProgram(gl, VERT_SRC, DYE_INJECT_FRAG);
-      const dyeBandInjectProg = linkProgram(gl, VERT_SRC, DYE_BAND_INJECT_FRAG);
-      const displayProg      = linkProgram(gl, VERT_SRC, DISPLAY_FRAG);
+      const dyeInjectProg     = linkProgram(gl, VERT_SRC, DYE_INJECT_FRAG, "dyeInject");
+      const dyeBandInjectProg = linkProgram(gl, VERT_SRC, DYE_BAND_INJECT_FRAG, "dyeBandInject");
+      // Sub-AC 6b: Velocity damping at right-click erase cursor
+      const velDampProg       = linkProgram(gl, VERT_SRC, VEL_DAMP_FRAG, "velDamp");
+      // Sub-AC 6c-i: Outward radial velocity injection at left-click injection point
+      const velRadialInjectProg = linkProgram(gl, VERT_SRC, VEL_RADIAL_INJECT_FRAG, "velRadialInject");
+      // Sub-AC 6c-ii: Inward radial velocity suction at right-click removal point
+      const velRadialSuckProg   = linkProgram(gl, VERT_SRC, VEL_RADIAL_SUCK_FRAG, "velRadialSuck");
+      const displayProg      = linkProgram(gl, VERT_SRC, DISPLAY_FRAG, "display");
 
       if (
         !advectVelProg    ||
+        !macroDriftProg   ||
         !bodyForceProg    ||
         !anchorSitesProg  ||
         !addForcesProg    ||
@@ -994,6 +1710,9 @@ export function FluidScene() {
         !advectDyeProg    ||
         !dyeInjectProg    ||
         !dyeBandInjectProg||
+        !velDampProg      ||
+        !velRadialInjectProg ||
+        !velRadialSuckProg ||
         !displayProg
       ) {
         console.error("[FluidSim] One or more shader programs failed to compile.");
@@ -1003,6 +1722,7 @@ export function FluidScene() {
 
       const programs: FluidPrograms = {
         advectVel:      advectVelProg,
+        macroDrift:     macroDriftProg,  // Sub-AC 2a: slow large-scale sweeping flow
         bodyForce:      bodyForceProg,
         anchorSites:    anchorSitesProg,
         addForces:      addForcesProg,
@@ -1015,6 +1735,9 @@ export function FluidScene() {
         advectDye:      advectDyeProg,
         dyeInject:      dyeInjectProg,      // Sub-AC 3b: single-point user injection
         dyeBandInject:  dyeBandInjectProg,  // Sub-AC 3b: 6-point auto-band injection
+        velDamp:        velDampProg,        // Sub-AC 6b: velocity damping at erase cursor
+        velRadialInject: velRadialInjectProg, // Sub-AC 6c-i: radial velocity injection
+        velRadialSuck:  velRadialSuckProg,  // Sub-AC 6c-ii: inward radial velocity suction
         display:        displayProg,
       };
 
@@ -1036,6 +1759,200 @@ export function FluidScene() {
 
       stateRef.current = { gl, programs, quad, gpu };
       rafRef.current = requestAnimationFrame(renderFrame);
+
+      // ── Sub-AC 7a-i: Native touch event listeners ────────────────────────
+      //
+      // React's synthetic pointer events do not reliably fire on iOS Safari for
+      // multi-touch or when the browser's touch-action default behaviour is
+      // partially suppressed.  Registering native touch listeners with
+      // { passive: false } lets us call preventDefault() to block scroll/zoom
+      // while still forwarding coordinates into the same simulation state refs
+      // (pointerRef, eraseRef, sinkRef, lastTapTimeRef, lastTapPosRef) that the
+      // React pointer handlers use.
+      //
+      // Coordinate mapping:
+      //   getBoundingClientRect() returns the CSS-pixel rect of the canvas.
+      //   nx = (touch.clientX - rect.left) / rect.width   → [0, 1] left→right
+      //   ny = 1.0 - (touch.clientY - rect.top) / rect.height → [0, 1] bottom→top
+      //   (WebGL UV origin is bottom-left; DOM origin is top-left — flip Y)
+      //
+      // Scale factors: rect.width / rect.height are in CSS pixels (independent of
+      // DPR), so the normalised UV coords are already DPR-invariant.  The canvas
+      // physical resolution (canvas.width = cssWidth * DPR) is irrelevant for the
+      // UV mapping step; the sim shaders work in UV space [0,1]².
+      //
+      // Only the first touch point (touches[0] / changedTouches[0]) drives the
+      // primary paint cursor.  Multi-touch will be handled by a separate AC.
+
+      const canvas = handle.canvas!;
+
+      const onTouchStart = (e: TouchEvent) => {
+        // Prevent default scroll / pinch-zoom on the canvas
+        e.preventDefault();
+
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const nx = (touch.clientX - rect.left) / rect.width;
+        const ny = 1.0 - (touch.clientY - rect.top) / rect.height;
+
+        // Activate paint cursor
+        pointerRef.current = { active: true, x: nx, y: ny, dx: 0, dy: 0 };
+
+        // Sub-AC 7a-ii: Record tap start time + UV position.
+        // onTouchEnd reads this to compute duration and decide if it qualifies
+        // as a short tap (< TAP_DURATION_THRESHOLD_MS).
+        tapStartRef.current = { time: Date.now(), x: nx, y: ny };
+
+        // Sub-AC 7b: Start long-press erase timer.
+        // Cancel any stale timer from a previous touch first.
+        if (longPressTimerRef.current !== null) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+        // Record origin so onTouchMove can measure displacement.
+        longPressOriginRef.current = { x: nx, y: ny };
+        // Schedule the erase activation after LONG_PRESS_DURATION_MS.
+        // The callback fires only if onTouchMove hasn't exceeded the movement
+        // threshold and onTouchEnd hasn't already cancelled it.
+        longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null;
+          const origin = longPressOriginRef.current;
+          if (!origin) return;
+          // Activate the erase cursor at the held position.
+          // The render loop (eraseRef check) continuously damps velocity
+          // and applies inward suction at this UV coordinate until the
+          // finger lifts (onTouchEnd sets eraseRef.active = false).
+          eraseRef.current = { active: true, x: origin.x, y: origin.y };
+          // Deactivate the paint cursor so we don't also inject dye
+          // while erasing (paint + erase simultaneously is jarring).
+          pointerRef.current.active = false;
+        }, LONG_PRESS_DURATION_MS);
+
+        // Double-tap detection: two taps < 350 ms apart and < 12% screen apart
+        const now = Date.now();
+        const dt_ms = now - lastTapTimeRef.current;
+        const last = lastTapPosRef.current;
+        const dist = Math.hypot(nx - last.x, ny - last.y);
+        if (dt_ms < 350 && dt_ms > 50 && dist < 0.12) {
+          const midX = (nx + last.x) * 0.5;
+          const midY = (ny + last.y) * 0.5;
+          sinkRef.current = {
+            active: true,
+            x: midX,
+            y: midY,
+            framesLeft: SINK_DURATION_FRAMES,
+          };
+        }
+        lastTapTimeRef.current = now;
+        lastTapPosRef.current = { x: nx, y: ny };
+      };
+
+      const onTouchMove = (e: TouchEvent) => {
+        e.preventDefault();
+
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const nx = (touch.clientX - rect.left) / rect.width;
+        const ny = 1.0 - (touch.clientY - rect.top) / rect.height;
+
+        // Sub-AC 7b: Cancel long-press timer if finger moved beyond threshold.
+        // This prevents accidental erase activation when the user intends to
+        // drag-paint.  We measure UV distance from the original contact point.
+        if (longPressTimerRef.current !== null) {
+          const origin = longPressOriginRef.current;
+          if (origin) {
+            const moved = Math.hypot(nx - origin.x, ny - origin.y);
+            if (moved > LONG_PRESS_MOVE_THRESHOLD) {
+              clearTimeout(longPressTimerRef.current);
+              longPressTimerRef.current = null;
+              longPressOriginRef.current = null;
+            }
+          }
+        }
+
+        const ptr = pointerRef.current;
+        if (ptr.active) {
+          ptr.dx = nx - ptr.x;
+          ptr.dy = ny - ptr.y;
+          ptr.x = nx;
+          ptr.y = ny;
+        }
+
+        // Erase cursor tracks touch position if active (long-press erase)
+        const erase = eraseRef.current;
+        if (erase.active) {
+          erase.x = nx;
+          erase.y = ny;
+        }
+      };
+
+      const onTouchEnd = (e: TouchEvent) => {
+        e.preventDefault();
+
+        // Sub-AC 7b: Cancel long-press timer on early touchend.
+        // If the finger lifted before the 600 ms window closed, the erase
+        // cursor should NOT activate.  Clear the timer and origin immediately.
+        if (longPressTimerRef.current !== null) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+          longPressOriginRef.current = null;
+        }
+
+        // Sub-AC 7a-ii: Short-tap detection.
+        // Measure duration from the stored touchstart timestamp.  If the finger
+        // lifted in less than TAP_DURATION_THRESHOLD_MS (200 ms) this is a short
+        // tap — schedule a fluid injection burst at the tap's UV grid position.
+        //
+        // We read the position from tapStartRef (set in onTouchStart) rather than
+        // changedTouches because the touch may have moved slightly and we want to
+        // inject at the initial contact point, not the final lift point.
+        //
+        // Guard: do not fire tap-injection if the long-press erase is already
+        // active — that would inject dye on lift after a completed long-press.
+        const tapStart = tapStartRef.current;
+        if (tapStart && !eraseRef.current.active) {
+          const duration = Date.now() - tapStart.time;
+          if (duration < TAP_DURATION_THRESHOLD_MS) {
+            // Short tap confirmed — queue injection burst at contact UV position
+            tapInjectRef.current = {
+              active: true,
+              x: tapStart.x,
+              y: tapStart.y,
+              framesLeft: TAP_BURST_FRAMES,
+            };
+          }
+          // Clear so stale data cannot trigger a second injection on the next lift
+          tapStartRef.current = null;
+        } else {
+          tapStartRef.current = null;
+        }
+
+        // Deactivate paint cursor when last finger lifts
+        if (e.touches.length === 0) {
+          pointerRef.current.active = false;
+          pointerRef.current.dx = 0;
+          pointerRef.current.dy = 0;
+          eraseRef.current.active = false;
+        }
+      };
+
+      // { passive: false } required so preventDefault() is honoured
+      canvas.addEventListener("touchstart", onTouchStart, { passive: false });
+      canvas.addEventListener("touchmove",  onTouchMove,  { passive: false });
+      canvas.addEventListener("touchend",   onTouchEnd,   { passive: false });
+      canvas.addEventListener("touchcancel", onTouchEnd,  { passive: false });
+
+      // Store for cleanup in the unmount effect
+      nativeTouchCanvasRef.current = canvas;
+      touchHandlersRef.current = {
+        start: onTouchStart,
+        move:  onTouchMove,
+        end:   onTouchEnd,
+      };
     },
     [renderFrame]
   );
@@ -1079,14 +1996,9 @@ export function FluidScene() {
         }
         lastTapTimeRef.current = now;
         lastTapPosRef.current = { x: nx, y: ny };
-
-        // Request mic on first user gesture (iOS requires gesture context)
-        if (mic.stateRef.current === "idle" || mic.stateRef.current === "stopped") {
-          mic.requestMic();
-        }
       }
     },
-    [mic]
+    []
   );
 
   const handlePointerMove = useCallback(
@@ -1139,27 +2051,83 @@ export function FluidScene() {
     setUnsupported(true);
   }, []);
 
-  // ─── Palette cycling (P key) ─────────────────────────────────────────────
+  // ─── Keyboard shortcuts: P (palette), F (faster), S (slower) ────────────
+  //
+  // P — cycle palette (existing behaviour, preserved)
+  // F — increase macro drift speed by one step (AC-3)
+  // S — decrease macro drift speed by one step (AC-3)
+  //
+  // Speed persists for the session (stored in speedIndexRef, synced via driftSpeedStore).
+
+  // ─── Shared action callbacks (keyboard + mobile HUD) ─────────────────────
+  //
+  // Extracted so the same logic can be triggered from both the keyboard handler
+  // and the MobileHUD touch buttons without duplication.
+
+  const handleCyclePalette = useCallback(() => {
+    const next = ((paletteRef.current + 1) % PALETTE_COUNT) as PaletteIndex;
+    fromPaletteRef.current = paletteRef.current;
+    paletteRef.current = next;
+    paletteBlendRef.current = 0;
+    notifyPaletteChange(next);
+  }, []);
+
+  const handleFaster = useCallback(() => {
+    const next = Math.min(
+      speedIndexRef.current + 1,
+      DRIFT_SPEED_COUNT - 1
+    ) as DriftSpeedIndex;
+    speedIndexRef.current = next;
+    notifyDriftSpeedChange(next);
+  }, []);
+
+  const handleSlower = useCallback(() => {
+    const next = Math.max(
+      speedIndexRef.current - 1,
+      0
+    ) as DriftSpeedIndex;
+    speedIndexRef.current = next;
+    notifyDriftSpeedChange(next);
+  }, []);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
+      // Guard: ignore if a text input / textarea has focus (don't steal typing)
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+
       if (e.code === "KeyP") {
-        const next = ((paletteRef.current + 1) % PALETTE_COUNT) as PaletteIndex;
-        fromPaletteRef.current = paletteRef.current;
-        paletteRef.current = next;
-        paletteBlendRef.current = 0;
-        notifyPaletteChange(next);
+        handleCyclePalette();
+      } else if (e.code === "KeyF") {
+        // AC-3: F key → increase drift speed (cap at max index)
+        handleFaster();
+      } else if (e.code === "KeyS") {
+        // AC-3: S key → decrease drift speed (cap at min index)
+        handleSlower();
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, []);
+  }, [handleCyclePalette, handleFaster, handleSlower]);
 
   // ─── Cleanup on unmount ───────────────────────────────────────────────────
 
   useEffect(() => {
     return () => {
       cancelAnimationFrame(rafRef.current);
+
+      // Remove native touch listeners registered in handleReady
+      const touchCanvas = nativeTouchCanvasRef.current;
+      const handlers = touchHandlersRef.current;
+      if (touchCanvas && handlers) {
+        touchCanvas.removeEventListener("touchstart",  handlers.start);
+        touchCanvas.removeEventListener("touchmove",   handlers.move);
+        touchCanvas.removeEventListener("touchend",    handlers.end);
+        touchCanvas.removeEventListener("touchcancel", handlers.end);
+        nativeTouchCanvasRef.current = null;
+        touchHandlersRef.current = null;
+      }
+
       const state = stateRef.current;
       if (!state) return;
       const { gl, programs, gpu } = state;
@@ -1197,7 +2165,12 @@ export function FluidScene() {
         onPointerLeave={handlePointerLeave}
         onContextMenu={handleContextMenu}
       />
-      <MicIndicator micState={mic.state} />
+      {/* MicIndicator hidden — will be restored later */}
+      <MobileHUD
+        onFaster={handleFaster}
+        onSlower={handleSlower}
+        onPalette={handleCyclePalette}
+      />
     </>
   );
 }

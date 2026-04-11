@@ -106,6 +106,24 @@ out vec4 outColor;
 
 ${BILERP_GLSL}
 
+// ── NaN/Inf guard helper ──────────────────────────────────────────────────────
+// Returns v if finite, else vec2(0.0).  Catches both NaN and Inf in one test.
+// Used to stop blown-up cells from propagating NaN across the whole field.
+vec2 safeVel(vec2 v) {
+  return (isnan(v.x) || isnan(v.y) || isinf(v.x) || isinf(v.y)) ? vec2(0.0) : v;
+}
+
+// Maximum velocity magnitude (grid-cells/step) before the cell is considered
+// blown-up and clamped.  Far above any realistic simulation value (equilibrium
+// ≈ 1.76 at 4× speed) but catches runaway accumulation before NaN occurs.
+const float VEL_MAX = 50.0;
+
+// Clamp velocity magnitude to VEL_MAX while preserving direction.
+vec2 clampVel(vec2 v) {
+  float vLen = length(v);
+  return (vLen > VEL_MAX) ? v * (VEL_MAX / vLen) : v;
+}
+
 void main() {
   // ── Step 1: Sample velocity at the current fragment position ────────────────
   // bilerp gives sub-texel precision even though velocity uses NEAREST filtering.
@@ -126,7 +144,10 @@ void main() {
 
   // ── Step 4: Apply dissipation and output ───────────────────────────────────
   // Slight energy reduction each step keeps the field bounded over time.
-  outColor = vec4(advected.xy * u_dissipation, 0.0, 1.0);
+  // NaN/Inf guard: if advection produced a NaN (e.g. from a previously blown-up
+  // neighbor at max speed settings), zero the cell rather than propagating NaN.
+  vec2 result = clampVel(safeVel(advected.xy * u_dissipation));
+  outColor = vec4(result, 0.0, 1.0);
 }
 `;
 
@@ -156,6 +177,100 @@ void main() {
   }
 
   outColor = vec4(vel, 0.0, 1.0);
+}
+`;
+
+// ─── Pass 1b: Macro Drift Velocity Field (Sub-AC 2a) ─────────────────────────
+//
+// Injects a slow, large-scale, divergence-free velocity field into the
+// simulation buffer every frame to create sweeping macro-scale movement.
+//
+// Design: three analytically divergence-free components:
+//
+//   (A) Zonal jet stream — horizontal drift that varies smoothly with y:
+//       ψ_A(y,t) = sin(kA · y + ωA · t + φA)
+//       u_A = ∂ψ_A/∂y = kA · cos(kA · y + ωA · t + φA)   ← x-velocity
+//       v_A = 0                                             ← y-velocity = 0
+//       ∂u_A/∂x = 0, ∂v_A/∂y = 0  →  ∇·(u_A, v_A) = 0  ✓
+//
+//   (B) Meridional circulation — vertical drift that varies smoothly with x:
+//       ψ_B(x,t) = sin(kB · x + ωB · t + φB)
+//       u_B = 0                                             ← x-velocity = 0
+//       v_B = −∂ψ_B/∂x = −kB · cos(kB · x + ωB · t + φB) ← y-velocity
+//       ∂u_B/∂x = 0, ∂v_B/∂y = 0  →  ∇·(u_B, v_B) = 0  ✓
+//
+//   (C) Slowly rotating global drift — spatially uniform, direction rotates ~90 s:
+//       u_C = G · cos(ωg · t),   v_C = G · sin(ωg · t)
+//       Uniform field: ∂/∂x = ∂/∂y = 0  →  ∇·(u_C, v_C) = 0  ✓
+//
+//   Total = (u_A + u_C, v_B + v_C) · u_driftScale
+//   Total is divergence-free (sum of divergence-free fields).
+//
+// Spatial scale: kA = kB = 1.1  →  one full wave per 0.91 UV unit.
+//   Features wider than the screen — creates smooth sweeping rather than
+//   oscillating bands.  Contrast with body force (freq=6.28, cell≈0.16 UV).
+//
+// Temporal scales:
+//   ωA = 2π/48 rad/s  →  48-second period for zonal drift
+//   ωB = 2π/63 rad/s  →  63-second period (incommensurable with A → no locking)
+//   ωg = 2π/90 rad/s  →  90-second rotation of global drift direction
+//
+// Amplitude: u_driftScale ≈ 0.0003.
+//   Equilibrium peak speed = scale / (1 − dissipation) = 0.0003/0.005 = 0.06 cells/step.
+//   Visible as a gentle sweeping motion that persists between user interactions.
+
+export const MACRO_DRIFT_FRAG = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_velocity;  // velocity field to accumulate drift into
+uniform float     u_time;      // elapsed seconds
+uniform float     u_driftScale;// overall amplitude multiplier
+
+out vec4 outColor;
+
+// Spatial wavenumbers (radians per UV unit)
+const float KA = 1.1;
+const float KB = 1.1;
+
+// Temporal angular frequencies (radians per second)
+const float OMEGA_A  = 6.2832 / 48.0;  // 48 s period — zonal drift
+const float OMEGA_B  = 6.2832 / 63.0;  // 63 s period — meridional drift
+const float OMEGA_G  = 6.2832 / 90.0;  // 90 s period — global direction rotation
+
+// Phase offsets to break symmetry at t=0
+const float PHI_A = 0.85;
+const float PHI_B = 2.10;
+const float PHI_G = 1.40;
+
+void main() {
+  vec2 vel = texture(u_velocity, v_uv).rg;
+
+  // ── Component A: Zonal drift (x-velocity varies with y) ────────────────────
+  // Stream function ψ_A(y,t) = sin(KA·y + ωA·t + φA)
+  // u_A = ∂ψ_A/∂y = KA·cos(KA·y + ωA·t + φA)
+  float argA = KA * v_uv.y + OMEGA_A * u_time + PHI_A;
+  float driftU = KA * cos(argA);
+
+  // ── Component B: Meridional drift (y-velocity varies with x) ───────────────
+  // Stream function ψ_B(x,t) = sin(KB·x + ωB·t + φB)
+  // v_B = −∂ψ_B/∂x = −KB·cos(KB·x + ωB·t + φB)
+  float argB = KB * v_uv.x + OMEGA_B * u_time + PHI_B;
+  float driftV = -KB * cos(argB);
+
+  // ── Component C: Slowly rotating global drift (spatially uniform) ──────────
+  // Direction angle: θ(t) = ωg·t + φg  (full rotation over ~90 s)
+  float theta = OMEGA_G * u_time + PHI_G;
+  // Amplitude modulation: pulsates gently between 0.4 and 1.0
+  float globalAmp = 0.70 + 0.30 * sin(OMEGA_G * u_time * 1.618 + 0.5);
+  float globalU = globalAmp * cos(theta);
+  float globalV = globalAmp * sin(theta);
+
+  // ── Combine and inject ──────────────────────────────────────────────────────
+  // Normalise: KA,KB amplify by wavenumber magnitude (~1.1); compensate here.
+  vec2 drift = vec2(driftU + globalU, driftV + globalV) / (KA + 1.0);
+
+  outColor = vec4(vel + drift * u_driftScale, 0.0, 1.0);
 }
 `;
 
@@ -330,36 +445,61 @@ vec2 streamForce(vec2 pos, float freq, float t) {
   float py = pos.y * freq;
   vec2 force = vec2(0.0);
 
-  // ── Mode 0: Planetary banding (large horizontal shear, very slow drift) ────
+  // ── Mode 0: Jupiter horizontal banding (near-zonal shear, kx ≈ 0) ──────────
+  //
+  // Sub-AC 2b-ii: kx reduced from 0.4 → 0.08 to produce nearly pure zonal flow.
+  // Stream function ψ ≈ sin(0.08·px + …) · sin(py + …):
+  //   u = ky · sin(kx·px) · cos(ky·py) ≈ cos(py)   (nearly uniform in x → band layers)
+  //   v = -kx · cos(kx·px) · sin(ky·py) ≈ 0         (near-zero meridional velocity)
+  //
+  // This produces horizontally layered east-west shear bands identical to Jupiter's
+  // visible belt/zone structure. The tiny residual x-variation (8% modulation)
+  // breaks perfect symmetry, seeding Kelvin-Helmholtz roll-up at shear boundaries.
+  // Amplitude boosted 0.35 → 0.45: primary driver of horizontal band structure.
+  // Drift rate slowed 0.07 → 0.04 t: bands evolve at planetary timescale.
   {
-    float argX = 0.4 * px + 0.07 * t + 0.00;
-    float argY = 1.0 * py + 0.07 * t + 1.20;
-    force += 0.35 * vec2( 1.0 * sin(argX) * cos(argY),
-                         -0.4 * cos(argX) * sin(argY));
+    float argX = 0.08 * px + 0.04 * t + 0.00;
+    float argY = 1.00 * py + 0.04 * t + 1.20;
+    force += 0.45 * vec2( 1.00 * sin(argX) * cos(argY),
+                         -0.08 * cos(argX) * sin(argY));
   }
 
-  // ── Mode 1: Great Red Spot core (slow counter-clockwise vortex) ────────────
+  // ── Mode 1: Great Red Spot core (stable counter-clockwise vortex) ──────────
+  //
+  // Sub-AC 2b-ii: amplitude boosted 0.30 → 0.34 to maintain GRS-scale vortex
+  // against the stronger shear from Mode 0. The vortex persists because its
+  // curl is actively reinforced by CONFINEMENT_EPSILON=0.38.
   {
     float argX = 1.0 * px + 0.11 * t + 0.70;
     float argY = 1.0 * py + 0.11 * t + 2.40;
-    force += 0.30 * vec2( 1.0 * sin(argX) * cos(argY),
+    force += 0.34 * vec2( 1.0 * sin(argX) * cos(argY),
                          -1.0 * cos(argX) * sin(argY));
   }
 
-  // ── Mode 2: Secondary eddies (mid-scale cells, 90° out of phase) ───────────
+  // ── Mode 2: Shear-layer eddies (horizontally elongated, kx < ky) ───────────
+  //
+  // Sub-AC 2b-ii: kx reduced 2.0 → 1.0, ky increased 2.0 → 2.5.
+  // kx < ky produces elliptical eddies elongated along the x-axis (horizontal),
+  // matching the observed aspect ratio of Jovian belt vortices (wider than tall).
+  // These eddies form preferentially at the shear boundaries between adjacent bands.
   {
-    float argX = 2.0 * px + 0.19 * t + 1.57;
-    float argY = 2.0 * py + 0.19 * t + 3.14;
-    force += 0.22 * vec2( 2.0 * sin(argX) * cos(argY),
-                         -2.0 * cos(argX) * sin(argY));
+    float argX = 1.00 * px + 0.19 * t + 1.57;
+    float argY = 2.50 * py + 0.19 * t + 3.14;
+    force += 0.22 * vec2( 2.50 * sin(argX) * cos(argY),
+                         -1.00 * cos(argX) * sin(argY));
   }
 
-  // ── Mode 3: Fine lava-lamp texture (asymmetric wavenumber, diagonal streaks)
+  // ── Mode 3: Fine horizontal texture (quasi-zonal, low amplitude) ────────────
+  //
+  // Sub-AC 2b-ii: kx reduced 3.0 → 1.5, ky reduced 1.0 → 0.8, amp 0.13 → 0.09.
+  // Previous mode 3 (kx=3 > ky=1) created diagonal streaks that broke up the
+  // horizontal band structure. New values (kx=1.5 > ky=0.8 still, but reduced)
+  // produce fine cloud-band texture within the wider horizontal bands.
   {
-    float argX = 3.0 * px + 0.13 * t + 4.71;
-    float argY = 1.0 * py + 0.13 * t + 0.55;
-    force += 0.13 * vec2( 1.0 * sin(argX) * cos(argY),
-                         -3.0 * cos(argX) * sin(argY));
+    float argX = 1.50 * px + 0.13 * t + 4.71;
+    float argY = 0.80 * py + 0.13 * t + 0.55;
+    force += 0.09 * vec2( 0.80 * sin(argX) * cos(argY),
+                         -1.50 * cos(argX) * sin(argY));
   }
 
   return force;
@@ -600,6 +740,183 @@ void main() {
   vec2 vel = texture(u_velocity, v_uv).rg;
   vel -= u_halfRdx * vec2(pR - pL, pT - pB);
 
+  // ── NaN/Inf guard ─────────────────────────────────────────────────────────
+  // Final projection stage: zero any cells that reached NaN/Inf before the
+  // projected velocity is read by advection and dye transport next frame.
+  if (isnan(vel.x) || isnan(vel.y) || isinf(vel.x) || isinf(vel.y)) {
+    vel = vec2(0.0);
+  }
+
+  outColor = vec4(vel, 0.0, 1.0);
+}
+`;
+
+// ─── Pass 5a-erase: Velocity Damping (right-click fluid removal) ─────────────
+//
+// Sub-AC 6b: Dampen/zero velocity in a Gaussian region at the erase cursor.
+// Called each frame while right-click is held to continuously remove fluid momentum.
+//
+// Multiplies velocity by (1 − strength × gaussian) — soft Gaussian zero that
+// fades to no-op outside the erase radius, preventing hard boundary artifacts.
+//
+// Uniforms:
+//   u_velocity — current velocity ping-pong read target
+//   u_center   — UV-space erase position [0,1]²
+//   u_radius   — Gaussian radius (UV units); 0.08 = broad erase brush
+//   u_strength — peak damping weight [0,1]; 1.0 = full zero at center
+
+export const VEL_DAMP_FRAG = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_velocity;
+uniform vec2  u_center;
+uniform float u_radius;
+uniform float u_strength;  // peak damping: 1.0 = full zero at center
+
+out vec4 outColor;
+
+void main() {
+  vec2 vel = texture(u_velocity, v_uv).rg;
+
+  // Gaussian soft-damp: vel *= (1 − strength × falloff)
+  vec2 d = v_uv - u_center;
+  float falloff = exp(-dot(d, d) / (u_radius * u_radius));
+  float damp = 1.0 - clamp(falloff * u_strength, 0.0, 1.0);
+  vel *= damp;
+
+  outColor = vec4(vel, 0.0, 1.0);
+}
+`;
+
+// ─── Pass 5a-inject: Radial Velocity Injection (left-click fluid injection) ───
+//
+// Sub-AC 6c-i: Apply outward radial velocity vectors around a fluid injection
+// point.  Every fragment receives a force pointing directly away from the
+// injection center, weighted by a Gaussian falloff and scaled by the injection
+// rate (u_magnitude).
+//
+// Physical analogy: a sub-surface pressure source — fluid pushed radially
+// outward in all directions from a single nozzle point, like a hydraulic
+// upwelling or a point-burst injection.  Combined with the constant-upward
+// impulse already applied in ADD_FORCES_FRAG (Stage 3), this creates a
+// visually richer "fountain" effect: the directional drag from the user's
+// movement is augmented by an isotropic radial spreading wave.
+//
+// Algorithm:
+//   d = v_uv − u_center                   (displacement from center)
+//   dist2 = dot(d, d)
+//   falloff = exp(−dist2 / u_radius²)     (Gaussian spatial weight)
+//   outward = (dist2 > 0) ? normalize(d) : vec2(0.0, 1.0)  (safe normalize)
+//   vel += outward × falloff × u_magnitude
+//
+// Uniforms:
+//   u_velocity  — current velocity ping-pong read target
+//   u_center    — UV-space injection position [0,1]²
+//   u_radius    — Gaussian falloff radius (UV units); 0.035 = moderate spread
+//   u_magnitude — peak velocity magnitude at center (grid-cells/step);
+//                 should scale with STATIC_INJECT_FORCE
+
+export const VEL_RADIAL_INJECT_FRAG = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_velocity;  // current velocity field (RG = ux, uy)
+uniform vec2  u_center;        // injection point in UV [0,1]²
+uniform float u_radius;        // Gaussian falloff radius (UV units)
+uniform float u_magnitude;     // peak velocity magnitude scaling (injection rate)
+
+out vec4 outColor;
+
+void main() {
+  vec2 vel = texture(u_velocity, v_uv).rg;
+
+  // ── Displacement from injection center ──────────────────────────────────────
+  vec2 d = v_uv - u_center;
+  float dist2 = dot(d, d);
+
+  // ── Gaussian spatial falloff ─────────────────────────────────────────────────
+  // Falls off as e^(-dist²/r²) — smooth, no hard boundary.
+  // At dist = r: weight ≈ 0.37 (37% of peak).
+  // At dist = 2r: weight ≈ 0.02 (negligible contribution beyond 2× radius).
+  float falloff = exp(-dist2 / (u_radius * u_radius));
+
+  // ── Safe outward radial direction ────────────────────────────────────────────
+  // At the exact center (dist2 ≈ 0) normalization is undefined.
+  // Fall back to (0, 1) = upward — physically coherent with the static upward
+  // injection impulse already present in Stage 3 (ADD_FORCES_FRAG).
+  // Threshold: 1e-8 in UV² ≈ 1/100th of a texel — never triggers in practice.
+  vec2 outward = (dist2 > 1.0e-8) ? (d / sqrt(dist2)) : vec2(0.0, 1.0);
+
+  // ── Accumulate radial outward velocity impulse ───────────────────────────────
+  vel += outward * falloff * u_magnitude;
+
+  outColor = vec4(vel, 0.0, 1.0);
+}
+`;
+
+// ─── Pass 5a-suck: Radial Velocity Suction (right-click fluid removal) ────────
+//
+// Sub-AC 6c-ii: Apply inward radial velocity vectors around a fluid removal
+// point.  Every fragment receives a force pointing directly toward the removal
+// center, weighted by a Gaussian falloff and scaled by the removal rate
+// (u_magnitude).
+//
+// Physical analogy: a sub-surface suction nozzle — fluid pulled radially
+// inward from all directions toward a single drain point, like a hydraulic
+// downwelling or a vacuum sink.  Combined with the velocity damping already
+// applied in Stage 9d (VEL_DAMP_FRAG), this creates a physically richer
+// "vacuum" effect: the momentum-zeroing is augmented by an isotropic radial
+// convergence wave that draws surrounding fluid toward the removal site.
+//
+// Algorithm:
+//   d = v_uv − u_center                   (displacement from center)
+//   dist2 = dot(d, d)
+//   falloff = exp(−dist2 / u_radius²)     (Gaussian spatial weight)
+//   inward = (dist2 > 0) ? −normalize(d) : vec2(0.0, −1.0)  (safe normalize)
+//   vel += inward × falloff × u_magnitude
+//
+// Uniforms:
+//   u_velocity  — current velocity ping-pong read target
+//   u_center    — UV-space removal position [0,1]²
+//   u_radius    — Gaussian falloff radius (UV units); 0.08 = broad suction brush
+//   u_magnitude — peak velocity magnitude at center (grid-cells/step);
+//                 scales with the erase rate for physically consistent removal
+
+export const VEL_RADIAL_SUCK_FRAG = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_velocity;  // current velocity field (RG = ux, uy)
+uniform vec2  u_center;        // removal point in UV [0,1]²
+uniform float u_radius;        // Gaussian falloff radius (UV units)
+uniform float u_magnitude;     // peak velocity magnitude scaling (removal rate)
+
+out vec4 outColor;
+
+void main() {
+  vec2 vel = texture(u_velocity, v_uv).rg;
+
+  // ── Displacement from removal center ───────────────────────────────────────
+  vec2 d = v_uv - u_center;
+  float dist2 = dot(d, d);
+
+  // ── Gaussian spatial falloff ────────────────────────────────────────────────
+  // Falls off as e^(-dist²/r²) — smooth, no hard boundary.
+  // At dist = r: weight ≈ 0.37 (37% of peak).
+  // At dist = 2r: weight ≈ 0.02 (negligible contribution beyond 2× radius).
+  float falloff = exp(-dist2 / (u_radius * u_radius));
+
+  // ── Safe inward radial direction ────────────────────────────────────────────
+  // At the exact center (dist2 ≈ 0) normalization is undefined.
+  // Fall back to (0, −1) = downward — physically coherent with suction pulling
+  // fluid down into the drain.
+  // Threshold: 1e-8 in UV² ≈ 1/100th of a texel — never triggers in practice.
+  vec2 inward = (dist2 > 1.0e-8) ? -(d / sqrt(dist2)) : vec2(0.0, -1.0);
+
+  // ── Accumulate radial inward velocity impulse ───────────────────────────────
+  vel += inward * falloff * u_magnitude;
+
   outColor = vec4(vel, 0.0, 1.0);
 }
 `;
@@ -831,6 +1148,19 @@ void main() {
   vec2 vel = texture(u_velocity, v_uv).rg;
   vel += force * u_dt;
 
+  // ── NaN/Inf guard + magnitude clamp ─────────────────────────────────────────
+  // Confinement is an explicit Euler step — the most numerically sensitive stage.
+  // At max speed (4×) forces are 4× stronger; the guard prevents a single
+  // blown-up cell from propagating NaN to all neighbors next frame.
+  // VEL_MAX = 50 grid-cells/step: far above realistic equilibrium (~1.76 at 4×)
+  // but catches runaway accumulation at extreme dt × ε × |ω| combinations.
+  if (isnan(vel.x) || isnan(vel.y) || isinf(vel.x) || isinf(vel.y)) {
+    vel = vec2(0.0);
+  } else {
+    float vLen = length(vel);
+    if (vLen > 50.0) vel = vel * (50.0 / vLen);
+  }
+
   outColor = vec4(vel, 0.0, 1.0);
 }
 `;
@@ -911,20 +1241,28 @@ void main() {
 `;
 
 // ─── Pass 7: Display / Palette Rendering ──────────────────────────────────────
-// Maps dye field luminance through one of 3 palettes redesigned for fluid flow.
+// Maps dye field luminance through one of 7 palettes redesigned for fluid flow.
 //
-// Sub-AC 3a: Palettes redesigned for visual target aesthetics:
-//   0 "Jovian"  — Jupiter Great Red Spot: mahogany → ochre → cream → amber
-//   1 "Magma"   — Lava lamp: indigo-black → electric magenta → amber → cream
+// Palettes:
+//   0 "Jovian"     — Jupiter Great Red Spot: mahogany → ochre → cream → amber
+//   1 "Magma"      — Lava lamp: indigo-black → electric magenta → amber → cream
 //   2 "CloudAtlas" — Earth orbit / gas nebula: void → midnight → cerulean → white
+//   3 "Aurora"     — Northern lights: black → violet → emerald → electric teal → cyan
+//   4 "Ember"      — Burning embers: black-red → ruby → orange → gold → pale gold
+//   5 "Abyss"      — Deep ocean bioluminescence: black → navy → cyan → white glow
+//   6 "Rainbow"    — Full spectrum ROYGBIV: dark violet base → violet → blue → green → yellow → red
 //
 // Velocity shimmer: high-speed regions get a subtle brightness boost so
 // the flow structure remains visible even in areas with little dye.
 //
 // Palette accent colours (matched in paletteStore.ts):
-//   0 → warm cream: rgb(244, 220, 160) #F4DC9F
-//   1 → amber gold: rgb(245, 185,  50) #F5B932
-//   2 → cerulean:   rgb(120, 190, 240) #78BEF0
+//   0 → warm cream:     rgb(244, 220, 160) #F4DC9F
+//   1 → amber gold:     rgb(245, 185,  50) #F5B932
+//   2 → cerulean:       rgb(120, 190, 240) #78BEF0
+//   3 → aurora green:   rgb(  0, 230, 120) #00E678
+//   4 → ember orange:   rgb(250, 140,  20) #FA8C14
+//   5 → biolum cyan:    rgb(  0, 230, 210) #00E6D2
+//   6 → rainbow lime:   rgb( 60, 255,  80) #3CFF50
 
 export const DISPLAY_FRAG = /* glsl */ `#version 300 es
 precision highp float;
@@ -932,7 +1270,7 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_dye;
 uniform sampler2D u_velocity;   // for velocity shimmer
-uniform int       u_palette;    // 0=Jovian, 1=Magma, 2=CloudAtlas
+uniform int       u_palette;    // 0=Jovian, 1=Magma, 2=CloudAtlas, 3=Aurora, 4=Ember, 5=Abyss, 6=Rainbow
 uniform float     u_time;       // seconds (unused, kept for API compat)
 
 out vec4 outColor;
@@ -991,6 +1329,84 @@ vec3 palette_cloud(float t) {
   }
 }
 
+// ── Palette 3: Aurora Borealis ────────────────────────────────────────────────
+// Northern lights display. Deep space black → electric violet → vivid emerald
+// green → electric teal → pale cyan-white glow.
+vec3 palette_aurora(float t) {
+  t = clamp(t, 0.0, 1.0);
+  if (t < 0.16) {
+    float s = t/0.16; return mix(vec3(0.002,0.002,0.015), vec3(0.130,0.020,0.380), s*s);
+  } else if (t < 0.38) {
+    float s = (t-0.16)/0.22; return mix(vec3(0.130,0.020,0.380), vec3(0.010,0.720,0.340), s*s);
+  } else if (t < 0.62) {
+    float s = (t-0.38)/0.24; return mix(vec3(0.010,0.720,0.340), vec3(0.000,0.900,0.760), s);
+  } else if (t < 0.82) {
+    float s = (t-0.62)/0.20; return mix(vec3(0.000,0.900,0.760), vec3(0.500,0.970,0.940), s);
+  } else {
+    float s = (t-0.82)/0.18; return mix(vec3(0.500,0.970,0.940), vec3(0.900,1.000,1.000), s);
+  }
+}
+
+// ── Palette 4: Ember ──────────────────────────────────────────────────────────
+// Burning embers / volcanic. Near-black deep crimson → dark ruby → blazing
+// orange-red → golden yellow → pale ivory glow.
+vec3 palette_ember(float t) {
+  t = clamp(t, 0.0, 1.0);
+  if (t < 0.18) {
+    float s = t/0.18; return mix(vec3(0.025,0.002,0.002), vec3(0.360,0.018,0.008), s*s);
+  } else if (t < 0.40) {
+    float s = (t-0.18)/0.22; return mix(vec3(0.360,0.018,0.008), vec3(0.900,0.160,0.010), s*s);
+  } else if (t < 0.64) {
+    float s = (t-0.40)/0.24; return mix(vec3(0.900,0.160,0.010), vec3(0.980,0.680,0.060), s);
+  } else if (t < 0.84) {
+    float s = (t-0.64)/0.20; return mix(vec3(0.980,0.680,0.060), vec3(0.995,0.960,0.800), s);
+  } else {
+    float s = (t-0.84)/0.16; return mix(vec3(0.995,0.960,0.800), vec3(1.000,1.000,0.980), s);
+  }
+}
+
+// ── Palette 5: Abyss ──────────────────────────────────────────────────────────
+// Deep ocean bioluminescence. Pure black → deep ocean navy → bioluminescent
+// cyan-teal → ethereal white glow.
+vec3 palette_abyss(float t) {
+  t = clamp(t, 0.0, 1.0);
+  if (t < 0.16) {
+    float s = t/0.16; return mix(vec3(0.000,0.001,0.008), vec3(0.004,0.030,0.200), s*s);
+  } else if (t < 0.40) {
+    float s = (t-0.16)/0.24; return mix(vec3(0.004,0.030,0.200), vec3(0.000,0.380,0.600), s*s);
+  } else if (t < 0.65) {
+    float s = (t-0.40)/0.25; return mix(vec3(0.000,0.380,0.600), vec3(0.000,0.900,0.820), s);
+  } else if (t < 0.84) {
+    float s = (t-0.65)/0.19; return mix(vec3(0.000,0.900,0.820), vec3(0.600,0.980,0.960), s);
+  } else {
+    float s = (t-0.84)/0.16; return mix(vec3(0.600,0.980,0.960), vec3(0.940,1.000,1.000), s);
+  }
+}
+
+// ── Palette 6: Rainbow ────────────────────────────────────────────────────────
+// Full-spectrum ROYGBIV. Background is deep violet-black; as luminance rises
+// the hue sweeps violet → blue → cyan → green → yellow → orange → red.
+// Uses analytic HSV→RGB so every wavelength gets equal screen time.
+vec3 palette_rainbow(float t) {
+  t = clamp(t, 0.0, 1.0);
+  // Keep background dark
+  if (t < 0.10) {
+    float s = t/0.10;
+    return mix(vec3(0.002,0.000,0.012), vec3(0.100,0.000,0.280), s*s);
+  }
+  float u = (t - 0.10) / 0.90;
+  // Hue sweeps from violet (0.75) down to red (0.0) as u goes 0→1
+  float hue = 0.75 * (1.0 - u);
+  // Brightness ramps up from dim to full over first 30% of u range
+  float val = 0.35 + 0.65 * smoothstep(0.0, 0.35, u);
+  // Analytic HSV s=1 → RGB: clamp(|mod(h*6 + offsets, 6) - 3| - 1, 0, 1)
+  vec3 rgb = clamp(
+    abs(mod(hue * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0,
+    0.0, 1.0
+  );
+  return val * rgb;
+}
+
 void main() {
   // ── Sample dye luminance ─────────────────────────────────────────────────────
   vec4 dye = texture(u_dye, v_uv);
@@ -1006,9 +1422,13 @@ void main() {
 
   // ── Palette lookup ───────────────────────────────────────────────────────────
   vec3 colour;
-  if (u_palette == 0)      colour = palette_jovian(t);
+  if      (u_palette == 0) colour = palette_jovian(t);
   else if (u_palette == 1) colour = palette_magma(t);
-  else                     colour = palette_cloud(t);
+  else if (u_palette == 2) colour = palette_cloud(t);
+  else if (u_palette == 3) colour = palette_aurora(t);
+  else if (u_palette == 4) colour = palette_ember(t);
+  else if (u_palette == 5) colour = palette_abyss(t);
+  else                     colour = palette_rainbow(t); // 6 = Rainbow
 
   // ── Subtle vignette ───────────────────────────────────────────────────────────
   vec2 c = v_uv - 0.5;

@@ -261,12 +261,12 @@ export interface FluidDisplayProgram {
   uPaletteBlend: WebGLUniformLocation;
 }
 
-export type PaletteIndex = 0 | 1 | 2;
-export const PALETTE_COUNT = 3 as const;
+export type PaletteIndex = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+export const PALETTE_COUNT = 7 as const;
 
 /**
  * Default palette loaded on page init.
- * 0 = Jupiter, 1 = Lava, 2 = Abyss
+ * 0 = Jupiter, 1 = Lava, 2 = Abyss, 3 = Aurora, 4 = Ember, 5 = Abyss2, 6 = Rainbow
  */
 export const DEFAULT_PALETTE_INDEX: PaletteIndex = 0;
 
@@ -275,6 +275,10 @@ export const PALETTE_NAMES: Record<PaletteIndex, string> = {
   0: "Jupiter",
   1: "Lava",
   2: "Abyss",
+  3: "Aurora",
+  4: "Ember",
+  5: "Abyss",
+  6: "Rainbow",
 };
 
 // ─── WebGL Helpers ────────────────────────────────────────────────────────────

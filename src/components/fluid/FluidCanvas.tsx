@@ -150,7 +150,6 @@ export const FluidCanvas = forwardRef<FluidCanvasHandle, FluidCanvasProps>(
       return () => {
         ro.disconnect();
         dprMq?.removeEventListener("change", handleDPRChange);
-        gl.getExtension("WEBGL_lose_context")?.loseContext();
         glRef.current = null;
         handleRef.current.gl = null;
         handleRef.current.canvas = null;
