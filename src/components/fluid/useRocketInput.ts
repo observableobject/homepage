@@ -1,0 +1,216 @@
+"use client";
+
+/**
+ * useRocketInput.ts — Rocket arrow-key input handler
+ *
+ * Registers keydown/keyup listeners on `window` for the four arrow keys.
+ * Maintains a live key-state map in a ref (no React re-renders on key events).
+ * Exposes `getSnapshot()` — a stable, zero-allocation per-frame read that
+ * returns the current `RocketInputSnapshot` for the rocket update loop.
+ *
+ * Key mapping:
+ *   ArrowUp    → thrustActive  (main engine on)
+ *   ArrowDown  → brakeActive   (retro / drag boost)
+ *   ArrowLeft  → rotateDir -1  (rotate counter-clockwise)
+ *   ArrowRight → rotateDir +1  (rotate clockwise)
+ *
+ * Design notes:
+ *   - Ref-based state avoids triggering React renders during the rAF loop.
+ *   - preventDefault() on arrow keys suppresses page-scroll while flying.
+ *   - Cleanup is handled by the returned hook teardown (useEffect return fn).
+ *   - No game-logic, no failure states — pure input surface.
+ */
+
+import { useEffect, useRef, useCallback } from "react";
+import { joystickInput } from "./rocketStore";
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+/**
+ * Per-frame input snapshot consumed by the rocket physics update loop.
+ *
+ * Semantics:
+ *   thrustActive   — main engine firing (ArrowUp held OR joystick pushed up)
+ *   brakeActive    — retro thrust / extra drag (ArrowDown held, joystick pushed
+ *                    down, OR center-tap: joystick active within dead zone)
+ *   rotateDir      — rotation direction: -1 = CCW, 0 = none, +1 = CW
+ *   thrustMagnitude — analog thrust scale ∈ [0, 1].
+ *                    Arrow keys always produce 1.0 when active.
+ *                    Joystick scales linearly with knob deflection beyond the
+ *                    dead zone: 0.0 at dead-zone edge → 1.0 at full deflection.
+ *                    Physics should multiply THRUST_ACCEL by this value so a
+ *                    gentle joystick nudge produces proportionally less thrust.
+ */
+export interface RocketInputSnapshot {
+  thrustActive: boolean;
+  brakeActive: boolean;
+  /** -1 | 0 | 1 */
+  rotateDir: -1 | 0 | 1;
+  /**
+   * Analog thrust scale ∈ [0, 1].
+   * 1.0 for arrow-key thrust; proportional to joystick deflection beyond dead zone.
+   * 0.0 when neither thrust source is active.
+   */
+  thrustMagnitude: number;
+}
+
+/** Internal mutable key-state map — never exposed directly. */
+interface KeyState {
+  up: boolean;
+  down: boolean;
+  left: boolean;
+  right: boolean;
+}
+
+const ARROW_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+]);
+
+/** Dead-zone radius for joystick input in normalised units [0,1].
+ *  Avoids accidental micro-inputs near the knob centre. */
+const JOY_DEAD = 0.25;
+
+// ─── Hook ─────────────────────────────────────────────────────────────────────
+
+/**
+ * useRocketInput — keyboard input surface for the rocket.
+ *
+ * @returns `getSnapshot` — call once per rAF frame to read current input.
+ *
+ * @example
+ * const getSnapshot = useRocketInput();
+ * // inside rAF loop:
+ * const { thrustActive, brakeActive, rotateDir } = getSnapshot();
+ */
+export function useRocketInput(): () => RocketInputSnapshot {
+  const keysRef = useRef<KeyState>({
+    up: false,
+    down: false,
+    left: false,
+    right: false,
+  });
+
+  // Stable snapshot getter — same function reference across all renders.
+  // Reads directly from the mutable ref; zero allocation in the hot path
+  // because the returned object is the same one we mutate in-place below.
+  const snapshotRef = useRef<RocketInputSnapshot>({
+    thrustActive: false,
+    brakeActive: false,
+    rotateDir: 0,
+    thrustMagnitude: 0,
+  });
+
+  const getSnapshot = useCallback((): RocketInputSnapshot => {
+    const k = keysRef.current;
+    const s = snapshotRef.current;
+    const joy = joystickInput;
+
+    // ── Joystick contribution ──────────────────────────────────────────────
+    //
+    // Displacement vector (joy.dx, joy.dy) is already normalised to [-1,+1]
+    // by VirtualJoystick.computeDelta. joy.magnitude is the Euclidean length
+    // computed once per touch event in setJoystickInput — zero alloc here.
+    //
+    // Control mapping (screen-space dy: positive = knob moved downward):
+    //   dy < -JOY_DEAD              → thrust  (knob pushed upward)
+    //   dy > +JOY_DEAD              → brake   (knob pushed downward)
+    //   magnitude ≤ JOY_DEAD, active → CENTER TAP → brake flag
+    //     Interpretation: user tapped ring without deflecting — "stop" gesture.
+    //   |dx| > JOY_DEAD             → rotation (-1 CCW, +1 CW)
+    //
+    // Analog thrust magnitude:
+    //   Arrow keys always produce thrustMagnitude = 1.0.
+    //   Joystick remaps the useful upward travel [JOY_DEAD, 1] → [0, 1]
+    //   so a barely-deflected push produces proportionally less acceleration.
+    //   This gives intuitive analog control feel on mobile.
+
+    const joyActive = joy.active;
+
+    // Center-tap: joystick is touched but knob is within the dead zone.
+    const isCenterTap = joyActive && joy.magnitude <= JOY_DEAD;
+
+    const joyThrust = joyActive && joy.dy < -JOY_DEAD;
+    // Brake: explicit downward push OR center-tap (stop gesture).
+    const joyBrake  = joyActive && (joy.dy > JOY_DEAD || isCenterTap);
+
+    const joyRotate: -1 | 0 | 1 = joyActive
+      ? joy.dx < -JOY_DEAD ? -1
+      : joy.dx >  JOY_DEAD ?  1
+      : 0
+      : 0;
+
+    // Analog thrust magnitude: remap past-dead-zone upward deflection to [0,1].
+    // joyThrust guarantees -joy.dy > JOY_DEAD, so rawUp > JOY_DEAD.
+    let joyMagnitude = 0;
+    if (joyThrust) {
+      const rawUp = -joy.dy; // positive: how far up the knob is pushed, ∈ (JOY_DEAD, 1]
+      // Linear remap: JOY_DEAD → 0, 1.0 → 1.0
+      joyMagnitude = (rawUp - JOY_DEAD) / (1.0 - JOY_DEAD);
+      // Clamp defensively (floating-point overshoot guard).
+      if (joyMagnitude > 1) joyMagnitude = 1;
+    }
+
+    s.thrustActive    = k.up   || joyThrust;
+    s.brakeActive     = k.down || joyBrake;
+    // Arrow key → full magnitude; joystick → analog magnitude; neither → 0.
+    s.thrustMagnitude = k.up ? 1.0 : joyMagnitude;
+
+    // Keyboard takes priority over joystick for rotation.
+    s.rotateDir = (
+      k.left && !k.right ? -1
+      : k.right && !k.left ? 1
+      : joyRotate
+    ) as -1 | 0 | 1;
+
+    return s;
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!ARROW_KEYS.has(e.key)) return;
+      // Prevent arrow keys from scrolling the page while rocket is active.
+      e.preventDefault();
+
+      const k = keysRef.current;
+      switch (e.key) {
+        case "ArrowUp":    k.up    = true; break;
+        case "ArrowDown":  k.down  = true; break;
+        case "ArrowLeft":  k.left  = true; break;
+        case "ArrowRight": k.right = true; break;
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!ARROW_KEYS.has(e.key)) return;
+
+      const k = keysRef.current;
+      switch (e.key) {
+        case "ArrowUp":    k.up    = false; break;
+        case "ArrowDown":  k.down  = false; break;
+        case "ArrowLeft":  k.left  = false; break;
+        case "ArrowRight": k.right = false; break;
+      }
+    };
+
+    // Blur resets all keys — prevents stuck-key when focus leaves window.
+    const handleBlur = () => {
+      const k = keysRef.current;
+      k.up = k.down = k.left = k.right = false;
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup",   handleKeyUp);
+    window.addEventListener("blur",    handleBlur);
+
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup",   handleKeyUp);
+      window.removeEventListener("blur",    handleBlur);
+    };
+  }, []);
+
+  return getSnapshot;
+}

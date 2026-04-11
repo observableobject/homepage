@@ -4,6 +4,19 @@ import { useRef, useState, useCallback, useEffect } from "react";
 import { FluidCanvas, FluidCanvasHandle } from "./FluidCanvas";
 import { MicIndicator } from "@/components/ui/MicIndicator";
 import { MobileHUD } from "./MobileHUD";
+import { RocketOverlay } from "./RocketOverlay";
+import { VirtualJoystick } from "./VirtualJoystick";
+import {
+  setJoystickInput,
+  clearJoystickInput,
+  rocketState,
+  DENSITY_SAMPLE_INTERVAL,
+  ROCKET_PHYSICS_FIDELITY,
+  getThrusterInjectionUV,
+  getRocketBoundingSamples,
+  BOUNDING_SAMPLE_COUNT,
+  pressureSamples,
+} from "./rocketStore";
 import { useMicrophone } from "@/hooks/useMicrophone";
 import {
   notifyPaletteChange,
@@ -854,6 +867,49 @@ export function FluidScene() {
    */
   const nanPixelBufRef = useRef<Float32Array | null>(null);
 
+  /**
+   * Sub-AC 4a: Frame counter for rocket fluid-density sampling.
+   * Incremented each frame; density readPixels fires every DENSITY_SAMPLE_INTERVAL
+   * frames (≈ 4 frames = 15 Hz at 60 fps) to limit GPU→CPU sync stalls.
+   */
+  const densityFrameCounterRef = useRef<number>(0);
+
+  /**
+   * Sub-AC 4a: Reusable 1-pixel (4-float RGBA) readPixels buffer.
+   * Allocated once on first density sample; reused every frame to avoid GC churn.
+   * 4 floats × 4 bytes = 16 bytes — minimal allocation.
+   */
+  const densityPixBufRef = useRef<Float32Array | null>(null);
+
+  /**
+   * Sub-AC 1: Reusable 5-pixel readPixels buffer for pressure gradient sampling.
+   *
+   * Layout (floats): [center×4, right×4, left×4, up×4, down×4] = 20 floats.
+   * Only the R channel (indices 0, 4, 8, 12, 16) is used — pressure is packed
+   * in R of the RGBA32F pressure texture (see fluidPingPong.ts).
+   *
+   * Sampled from the pressure FBO inside the density-sample interval block so
+   * both density and pressure gradients are updated at the same 15 Hz rate —
+   * no additional GPU→CPU sync stalls beyond what density sampling already costs.
+   *
+   * Memory: 5 × 4 × 4 bytes = 80 bytes — negligible.
+   */
+  const pressureGradPixBufRef = useRef<Float32Array | null>(null);
+
+  /**
+   * Sub-AC 9a-ii: Reusable pressure readback pixel buffer.
+   *
+   * Size: BOUNDING_SAMPLE_COUNT × 4 floats (one RGBA texel per sample point).
+   * Only the R component of each texel is used — the pressure field packs its
+   * scalar value in the R channel of the RGBA16F texture (see framebuffers.ts).
+   *
+   * Allocated lazily on first pressure readback; reused every subsequent tick
+   * to avoid GC churn on the hot render-loop path.
+   *
+   * Memory: 13 × 4 × 4 bytes = 208 bytes — negligible.
+   */
+  const pressurePixBufRef = useRef<Float32Array | null>(null);
+
   const pointerRef = useRef({
     active: false,
     x: 0,
@@ -1359,6 +1415,187 @@ export function FluidScene() {
         }
       }
 
+      // ── Stage 5.6.D: Rocket wake disturbance + thruster exhaust (Sub-AC 2c-iii) ──
+      //
+      // Two-way coupling: rocket motion and thrust inject velocity into the fluid
+      // each frame, driving visible wake trails and exhaust plumes.
+      //
+      // Both passes run BEFORE divergence / pressure solve (Stage 6) so the Poisson
+      // solver sees the fully-updated velocity field and correctly removes divergence
+      // introduced by the injected forces — same rationale as the other Stage 5.6 passes.
+      //
+      // Pass D1 — Wake disturbance:
+      //   Injects the rocket's velocity vector as a Gaussian force splat at the
+      //   rocket's current UV position.  Models the fluid displacement created as
+      //   the rocket body moves through the medium.
+      //   Strength ∝ rocket speed × dt × WAKE_FORCE_SCALE × ROCKET_PHYSICS_FIDELITY.
+      //   Skipped when speed < MIN_WAKE_SPEED to avoid zero-force GPU round-trips.
+      //
+      // Pass D2 — Thruster exhaust:
+      //   When rocketState.thrusting, injects a directional force at the nozzle
+      //   position (rocket centroid offset backward along exhaust axis).
+      //   Direction: exhaust = (−sin θ, −cos θ) — opposite to nose heading.
+      //   Creates a visible thrust plume in the dye field (via advection of dye
+      //   by the injected velocity) and pushes surrounding fluid backward.
+      //
+      // Both passes use the existing addForces Gaussian splat program — no new
+      // shader is needed.  ROCKET_PHYSICS_FIDELITY uniformly scales both
+      // injection strengths; set it to 0 to disable all rocket→fluid coupling.
+      {
+        const prog = programs.addForces;
+
+        // ── D1: Wake disturbance ─────────────────────────────────────────────
+        // Constants defined inline (small, frame-local — no GC overhead).
+        //
+        // Sub-AC 5c: Wake radius scales with rocket speed so a slow/idle rocket
+        // leaves a tight disturbance and a fast-moving rocket carves a wider wake.
+        //   WAKE_RADIUS_MIN (0.010 UV): minimum footprint just above threshold speed
+        //   WAKE_RADIUS_MAX (0.032 UV): maximum footprint at top speed
+        //   Radius interpolates linearly between min and max via (spd / MAX_SPEED).
+        //   MAX_SPEED_WAKE = 0.42 UV/s — matches RocketOverlay MAX_SPEED constant.
+        //   Idle rocket (speed ≤ MIN_WAKE_SPEED) skips the pass entirely → zero injection.
+        const WAKE_RADIUS_MIN  = 0.010;  // UV — tight wake at near-threshold speed
+        const WAKE_RADIUS_MAX  = 0.032;  // UV — broad wake at full speed
+        const WAKE_FORCE_SCALE = 0.28;   // velocity (UV/s) → force (grid units/step) conversion
+        const MIN_WAKE_SPEED   = 0.003;  // UV/s — skip sub-threshold perturbations
+        const MAX_SPEED_WAKE   = 0.42;   // UV/s — mirrors RocketOverlay MAX_SPEED
+
+        // Sub-AC 5b: use precomputed speed scalar from rocketState (avoids sqrt hot-path)
+        const rocketSpd = rocketState.speed;
+
+        if (rocketSpd > MIN_WAKE_SPEED) {
+          // Sub-AC 5c: speed-scaled wake radius — grows linearly from min to max.
+          // Clamped to [0,1] to handle any floating-point overshoot above MAX_SPEED.
+          const spdT = Math.min(rocketSpd / MAX_SPEED_WAKE, 1.0);
+          const wakeRadius = WAKE_RADIUS_MIN + (WAKE_RADIUS_MAX - WAKE_RADIUS_MIN) * spdT;
+
+          // Scale rocket velocity (UV/s) by dt to get per-frame displacement,
+          // then multiply by WAKE_FORCE_SCALE and ROCKET_PHYSICS_FIDELITY.
+          const wakeFx = rocketState.vx * dt * WAKE_FORCE_SCALE * ROCKET_PHYSICS_FIDELITY;
+          const wakeFy = rocketState.vy * dt * WAKE_FORCE_SCALE * ROCKET_PHYSICS_FIDELITY;
+
+          const velSrc = getReadTarget(velocity);
+          const velDst = getWriteTarget(velocity);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+          gl.useProgram(prog);
+          bindTex(prog, "u_velocity", velSrc.texture, 0);
+          gl.uniform2f(gl.getUniformLocation(prog, "u_splatPos"),    rocketState.x, rocketState.y);
+          gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"),  wakeFx, wakeFy);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_splatRadius"), wakeRadius);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"),     1.0);
+          drawQuad(prog);
+          swapPingPong(velocity);
+        }
+
+        // ── D2: Thruster exhaust ─────────────────────────────────────────────
+        // Inject a directed velocity burst at the nozzle when thrust is active.
+        // Angle convention: 0 = nose up (+Y), clockwise positive.
+        //   Nose direction:    ( sin θ,  cos θ)
+        //   Exhaust direction: (−sin θ, −cos θ)
+        //
+        // Sub-AC 5a: nozzle world-space UV position computed by the canonical
+        // getThrusterInjectionUV() helper (rocketStore.ts) which reads the live
+        // rocketState each frame.  No inline offset math here — single source of
+        // truth for nozzle placement used by both this stage and any future callers.
+        //
+        // Analog scaling: rocketState.thrustMagnitude ∈ [0, 1] carries the
+        // joystick's partial deflection through to the exhaust force, so a
+        // gentle joystick push produces proportionally less exhaust than a
+        // full push or an arrow-key press (which always produces 1.0).
+        // This ensures both input sources drive the SAME injection logic with
+        // correct analog feel — keyboard and joystick paths are unified.
+        if (rocketState.thrusting) {
+          // ── Sub-AC 6a-ii: Cone velocity injection ────────────────────────────
+          //
+          // Replace single-axis Gaussian splat with a 3-ray cone fan behind the
+          // nozzle.  Each ray rotates from the central exhaust axis by ±CONE_HALF_ANGLE
+          // so the combined plume spreads into a bell-shaped exhaust pattern.
+          //
+          // Cone geometry:
+          //   CONE_HALF_ANGLE  : fan half-width in radians (~17°)
+          //   CONE_SPREAD_DIST : UV offset of each splat centre along its own ray,
+          //                      widening the plume base at the nozzle exit.
+          //   CONE_RAY_RADIUS  : per-ray Gaussian radius — tighter than the old
+          //                      single splat (0.015 vs 0.020) so three overlapping
+          //                      Gaussians span a similar effective footprint.
+          //
+          // Force weighting: center 0.55, each wing 0.35 (total ~1.25×).
+          // Slightly above 1.0 so the spread cone matches the momentum of the
+          // original single splat while distributing it across the fan.
+          //
+          // Performance: 3 addForces passes when thrusting (was 1).
+          // Each pass = one full-screen quad over 256×256 velocity tex (~65k frags).
+          // Marginal cost ≈ +0.1 ms per frame — well within the 55fps hard floor.
+
+          const THRUSTER_BASE    = 0.012 * ROCKET_PHYSICS_FIDELITY; // grid units/step at full power
+          // Scale by analog magnitude: keyboard → 1.0 (full), joystick → [0,1] (proportional).
+          const THRUSTER_FORCE   = THRUSTER_BASE * rocketState.thrustMagnitude;
+          // Sub-AC 5c: cone ray radius scales with thrustMagnitude so a gentle nudge
+          // produces a tight, narrow plume and full thrust spreads a wider exhaust fan.
+          //   CONE_RAY_RADIUS_MIN (0.008 UV): tight focused plume at lowest thrust
+          //   CONE_RAY_RADIUS_MAX (0.018 UV): broadest plume at full thrust (keyboard/full joystick)
+          // At thrustMagnitude=0 the outer `if (rocketState.thrusting)` guard prevents entry,
+          // so this scaling only operates over the active range [> 0, 1].
+          const CONE_RAY_RADIUS_MIN = 0.008;
+          const CONE_RAY_RADIUS_MAX = 0.018;
+          const CONE_RAY_RADIUS  = CONE_RAY_RADIUS_MIN +
+            (CONE_RAY_RADIUS_MAX - CONE_RAY_RADIUS_MIN) * rocketState.thrustMagnitude;
+          const CONE_HALF_ANGLE  = 0.30;   // rad ≈ 17° — half-width of exhaust cone
+          const CONE_SPREAD_DIST = 0.010;  // UV — wing splat centre offset along ray direction
+
+          // Sub-AC 5a: canonical nozzle UV — single source of truth from rocketStore.
+          const { x: nozzleX, y: nozzleY } = getThrusterInjectionUV();
+
+          // Sub-AC 6a-i: precomputed exhaust axis from rocketState — no trig here.
+          // thrusterFacingX = −sin(angle), thrusterFacingY = −cos(angle)
+          const exX = rocketState.thrusterFacingX;
+          const exY = rocketState.thrusterFacingY;
+
+          // Cone ray table: [rotation offset from exhaust axis (rad), force weight].
+          // Three rays: left wing (−θ), center axis (0), right wing (+θ).
+          // Positive rotation = clockwise (screen/UV convention matches rocketState.angle).
+          const CONE_RAYS: [number, number][] = [
+            [-CONE_HALF_ANGLE, 0.35], // left-wing ray
+            [0,                0.55], // central axis (dominant)
+            [ CONE_HALF_ANGLE, 0.35], // right-wing ray
+          ];
+
+          for (const [rayAngle, weight] of CONE_RAYS) {
+            // Rotate central exhaust vector by rayAngle via 2D rotation matrix:
+            //   [cosθ  −sinθ] [exX]   [cosθ·exX − sinθ·exY]
+            //   [sinθ   cosθ] [exY] = [sinθ·exX + cosθ·exY]
+            const cosR = Math.cos(rayAngle);
+            const sinR = Math.sin(rayAngle);
+            const rayX = cosR * exX - sinR * exY;
+            const rayY = sinR * exX + cosR * exY;
+
+            // Splat origin: nozzle exit + small step along this ray.
+            // Offsets the wing plumes slightly to the side so the plume base
+            // is visually wider than a single centred point injection.
+            const splatX = nozzleX + rayX * CONE_SPREAD_DIST;
+            const splatY = nozzleY + rayY * CONE_SPREAD_DIST;
+
+            // Velocity vector for this ray: direction × magnitude × per-ray weight.
+            const forceX = rayX * THRUSTER_FORCE * weight;
+            const forceY = rayY * THRUSTER_FORCE * weight;
+
+            // Inject into velocity field.  swapPingPong after each pass so the
+            // next ray reads the already-modified field (rays compose additively).
+            const velSrc = getReadTarget(velocity);
+            const velDst = getWriteTarget(velocity);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, velDst.fbo);
+            gl.useProgram(prog);
+            bindTex(prog, "u_velocity", velSrc.texture, 0);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_splatPos"),    splatX, splatY);
+            gl.uniform2f(gl.getUniformLocation(prog, "u_splatForce"),  forceX, forceY);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_splatRadius"), CONE_RAY_RADIUS);
+            gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"),     1.0);
+            drawQuad(prog);
+            swapPingPong(velocity);
+          }
+        }
+      }
+
       // ── Stage 6: Divergence ───────────────────────────────────────────────
       // Overwrites divergence.fbo unconditionally — safe after Stage 5.5 borrow.
       {
@@ -1571,6 +1808,169 @@ export function FluidScene() {
 
       // (Stage 9e removed — double-tap vacuum sink velocity splats moved to Stage 5.6
       //  so they apply before the pressure solve per Sub-AC 6c-iii.)
+
+      // ── Sub-AC 4a + 4b: Rocket fluid-density sampling + gradient ────────────────
+      //
+      // Sub-AC 4a: Samples a single RGBA32F texel from the dye read target at
+      // the rocket's current UV position.  Converts R/G/B to BT.601 luma and
+      // stores the result in rocketState.localDensity ∈ [0, 1].
+      //
+      // Sub-AC 4b: Also samples 4 neighbour pixels (±DENSITY_GRAD_STEP texels
+      // in X and Y) to compute a central-difference density gradient:
+      //   gx = (lumaRight − lumaLeft) / (2 × DENSITY_GRAD_STEP)
+      //   gy = (lumaUp    − lumaDown) / (2 × DENSITY_GRAD_STEP)
+      // Stored in rocketState.densityGradX / densityGradY.  Read each frame
+      // by RocketOverlay to apply the pressure-drift force:
+      //   vx -= PRESSURE_DRIFT_K × FIDELITY × densityGradX
+      //   vy -= PRESSURE_DRIFT_K × FIDELITY × densityGradY
+      // (negative gradient → repulsion from bright high-density zones)
+      //
+      // PERFORMANCE:
+      //   5 readPixels calls × 1 pixel each = 5 GPU→CPU sync stalls per sample.
+      //   Fires every DENSITY_SAMPLE_INTERVAL=4 frames → ~15 Hz.
+      //   Cost ≈ 0.2–0.5 ms total per sample interval (negligible at 16.7 ms budget).
+      //
+      // COORDINATE MAPPING (UV → texel):
+      //   rocketState.x ∈ [0,1] → tx = floor(x × simW), clamped to [0, simW-1]
+      //   rocketState.y ∈ [0,1] → ty = floor(y × simH), clamped to [0, simH-1]
+      //   (Y origin: WebGL bottom-left matches UV convention)
+      //
+      // LUMA FORMULA (BT.601):
+      //   L = 0.299·R + 0.587·G + 0.114·B  — clamped to [0, 1]
+      {
+        densityFrameCounterRef.current += 1;
+        if (densityFrameCounterRef.current >= DENSITY_SAMPLE_INTERVAL) {
+          densityFrameCounterRef.current = 0;
+
+          // Lazy-allocate a 5-pixel RGBA read buffer (5 × 4 floats = 80 bytes).
+          // Layout: [center(0..3), right(4..7), left(8..11), up(12..15), down(16..19)]
+          if (!densityPixBufRef.current || densityPixBufRef.current.length < 20) {
+            densityPixBufRef.current = new Float32Array(20);
+          }
+          const dpBuf = densityPixBufRef.current;
+
+          // Map rocket UV position to dye texture texel coordinates.
+          const tx = Math.max(0, Math.min(simW - 1, Math.floor(rocketState.x * simW)));
+          const ty = Math.max(0, Math.min(simH - 1, Math.floor(rocketState.y * simH)));
+
+          // Gradient sample step (texels). 4 texels at 256-wide sim ≈ 1.6% UV.
+          // Large enough for a meaningful gradient; small enough to stay local.
+          const DENSITY_GRAD_STEP = 4;
+
+          // Neighbour texel coordinates — clamped so we never read outside the texture.
+          const txR = Math.min(simW - 1, tx + DENSITY_GRAD_STEP);
+          const txL = Math.max(0, tx - DENSITY_GRAD_STEP);
+          const tyU = Math.min(simH - 1, ty + DENSITY_GRAD_STEP);
+          const tyD = Math.max(0, ty - DENSITY_GRAD_STEP);
+
+          const dyeReadFbo = getReadTarget(dye).fbo;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, dyeReadFbo);
+
+          // Read center + 4 neighbour pixels (5 sequential single-pixel reads).
+          // Using gl.readPixels with byte-offset parameter (WebGL2 BYTES_PER_ELEMENT).
+          gl.readPixels(tx,  ty,  1, 1, gl.RGBA, gl.FLOAT, dpBuf,  0); // center
+          gl.readPixels(txR, ty,  1, 1, gl.RGBA, gl.FLOAT, dpBuf,  4); // right
+          gl.readPixels(txL, ty,  1, 1, gl.RGBA, gl.FLOAT, dpBuf,  8); // left
+          gl.readPixels(tx,  tyU, 1, 1, gl.RGBA, gl.FLOAT, dpBuf, 12); // up
+          gl.readPixels(tx,  tyD, 1, 1, gl.RGBA, gl.FLOAT, dpBuf, 16); // down
+
+          // BT.601 luma helper — clamp to [0,1] for RGBA32F overflow safety.
+          const luma = (off: number) =>
+            Math.max(0, Math.min(1,
+              0.299 * dpBuf[off] + 0.587 * dpBuf[off + 1] + 0.114 * dpBuf[off + 2]
+            ));
+
+          const lumaCenter = luma(0);
+          const lumaRight  = luma(4);
+          const lumaLeft   = luma(8);
+          const lumaUp     = luma(12);
+          const lumaDown   = luma(16);
+
+          // Sub-AC 4a: store local density at rocket position.
+          rocketState.localDensity = lumaCenter;
+
+          // Sub-AC 4b: central-difference gradient (luma per texel).
+          // Dividing by 2 × DENSITY_GRAD_STEP normalises to "luma change per texel".
+          // If left/right clamped to same texel, gx = 0 — no spurious edge forces.
+          const twoStep = 2 * DENSITY_GRAD_STEP;
+          rocketState.densityGradX = (lumaRight - lumaLeft) / twoStep;
+          rocketState.densityGradY = (lumaUp    - lumaDown) / twoStep;
+
+          // Restore viewport and unbind FBO before continuing.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, simW, simH);
+        }
+      }
+
+      // ── Sub-AC 9a-ii: Pressure field readback at bounding sample points ───────
+      //
+      // Reads the Poisson-solved scalar pressure value (R channel of RGBA16F) from
+      // the pressure FBO at each of the BOUNDING_SAMPLE_COUNT (13) UV sample points
+      // computed by getRocketBoundingSamples().  Results are stored as a flat
+      // Float32Array in rocketStore.pressureSamples[0..BOUNDING_SAMPLE_COUNT-1].
+      //
+      // Fires on the same cadence as the density readback above
+      // (every DENSITY_SAMPLE_INTERVAL frames ≈ 15 Hz at 60 fps).
+      //
+      // PERFORMANCE:
+      //   13 readPixels calls × 1 pixel each, all on the same already-bound FBO.
+      //   After the first readPixels stalls the GPU pipeline, subsequent calls on
+      //   the same framebuffer are cheaper (pipeline already flushed).
+      //   Total extra cost per sample tick ≈ 0.3–0.8 ms — within the 16.7 ms budget.
+      //
+      // COORDINATE MAPPING (UV → texel):
+      //   pt.x ∈ [0,1] → tx = clamp(floor(pt.x × simW), 0, simW-1)
+      //   pt.y ∈ [0,1] → ty = clamp(floor(pt.y × simH), 0, simH-1)
+      //   (WebGL bottom-left origin matches UV [0,1]² convention.)
+      //
+      // PRESSURE CHANNEL:
+      //   The pressure field is packed into the R channel of the RGBA16F texture
+      //   (see framebuffers.ts field layout comment).  pressureSamples[i] = R value
+      //   = Poisson-solved pressure scalar at that UV location.
+      //   Range: (−∞, +∞) — positive in high-pressure regions (bow wave ahead of
+      //   rocket), negative in low-pressure wake regions (behind rocket).
+      {
+        // Fire on the same tick as density readback: when the density counter just
+        // reset to 0 we are exactly at the sample interval boundary.
+        if (densityFrameCounterRef.current === 0) {
+          // Lazy-allocate the pixel buffer: BOUNDING_SAMPLE_COUNT texels × 4 floats.
+          if (
+            !pressurePixBufRef.current ||
+            pressurePixBufRef.current.length < BOUNDING_SAMPLE_COUNT * 4
+          ) {
+            pressurePixBufRef.current = new Float32Array(BOUNDING_SAMPLE_COUNT * 4);
+          }
+          const pBuf = pressurePixBufRef.current;
+
+          // Bind the pressure READ target FBO once — all 13 samples use the same FBO.
+          const pressureReadFbo = getReadTarget(pressure).fbo;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, pressureReadFbo);
+
+          // Get the current bounding sample UV positions (mutated in-place, zero alloc).
+          const samples = getRocketBoundingSamples();
+
+          for (let i = 0; i < BOUNDING_SAMPLE_COUNT; i++) {
+            const pt = samples[i];
+
+            // UV → texel coordinate, clamped to valid texture bounds.
+            const tx = Math.max(0, Math.min(simW - 1, Math.floor(pt.x * simW)));
+            const ty = Math.max(0, Math.min(simH - 1, Math.floor(pt.y * simH)));
+
+            // Read 1 pixel (RGBA) into the slot for this sample point.
+            // pBuf layout: [R0, G0, B0, A0, R1, G1, B1, A1, ...]
+            gl.readPixels(tx, ty, 1, 1, gl.RGBA, gl.FLOAT, pBuf, i * 4);
+
+            // Extract scalar pressure from R channel — only R holds pressure data.
+            // Guard against NaN/Inf from a pathological pressure state.
+            const p = pBuf[i * 4];
+            pressureSamples[i] = isFinite(p) ? p : 0;
+          }
+
+          // Unbind FBO and restore viewport.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, simW, simH);
+        }
+      }
 
       // ── Sub-AC 2b-iii-C: CPU-side NaN / blow-up detection ───────────────────
       // Fires every NAN_CHECK_INTERVAL frames.  Reads 4 scattered pixels from the
@@ -2170,6 +2570,13 @@ export function FluidScene() {
         onFaster={handleFaster}
         onSlower={handleSlower}
         onPalette={handleCyclePalette}
+      />
+      {/* Rocket ship SVG overlay — spawns at random position on mount */}
+      <RocketOverlay />
+      {/* Virtual joystick — touch-only, hidden on desktop */}
+      <VirtualJoystick
+        onMove={setJoystickInput}
+        onRelease={clearJoystickInput}
       />
     </>
   );
