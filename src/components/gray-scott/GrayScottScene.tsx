@@ -1037,21 +1037,6 @@ export function GrayScottScene() {
       pointerURef.current = nx;
       pointerVRef.current = ny;
 
-      // ── First-interaction mic request ─────────────────────────────────────────
-      //
-      // getUserMedia MUST be called from within a user gesture context (browser
-      // autoplay + media capture policy). The first pointer-down is the earliest
-      // safe point to request mic access — it satisfies the gesture requirement
-      // on all major browsers (Chrome, Firefox, Safari, Edge).
-      //
-      // We only request ONCE (micRequestedRef prevents repeated dialogs).
-      // After the initial prompt, the M key handles toggle on/off.
-      // If denied or unavailable, the simulation continues silently.
-      if (!micRequestedRef.current) {
-        micRequestedRef.current = true;
-        mic.requestMic();
-      }
-
       // ── Mouse param bias — onset ──────────────────────────────────────────
       //
       // On pointer-down, begin blending simulation params toward the
@@ -1712,8 +1697,8 @@ export function GrayScottScene() {
         onPointerLeave={handlePointerLeave}
         onContextMenu={handleContextMenu}
       />
-      {/* Mic-active badge — visible only when stream is live */}
-      <MicIndicator micState={mic.state} />
+      {/* Mic toggle button — always visible; activates on explicit click only */}
+      <MicIndicator micState={mic.state} onToggle={mic.toggleMic} />
     </>
   );
 }

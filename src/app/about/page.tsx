@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "vf — about",
-  description: "About Vincent Frascello",
+  title: "🚀",
+  description: "",
 };
 
 /**
