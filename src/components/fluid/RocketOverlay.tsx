@@ -73,7 +73,7 @@ const TWO_PI = Math.PI * 2;
  *
  * Scaled by ROCKET_PHYSICS_FIDELITY so a single constant governs all coupling strength.
  */
-const PRESSURE_DRIFT_K = 0.03; // UV·texel / (frame · luma) — fluid pressure clearly felt
+const PRESSURE_DRIFT_K = 0.07; // UV·texel / (frame · luma) — fluid pressure clearly felt
 
 /**
  * Sub-AC 4c: Maximum pressure-force impulse magnitude in UV/s.
@@ -92,7 +92,7 @@ const PRESSURE_DRIFT_K = 0.03; // UV·texel / (frame · luma) — fluid pressure
  *
  * At FIDELITY=0 the entire coupling is silenced (cap → 0, force → 0).
  */
-const MAX_PRESSURE_IMPULSE = 0.20; // UV/s — per-fidelity cap on pressure drift impulse
+const MAX_PRESSURE_IMPULSE = 0.45; // UV/s — per-fidelity cap on pressure drift impulse
 
 /**
  * Sub-AC 4c: Density-extreme attenuation edge width (fraction of luma range).
@@ -169,7 +169,7 @@ const BRAKE_DRAG_COEFF = 3.6; // s⁻¹ — retro-thruster deceleration rate
  * 0.0004 = subtle sweep that matches visual flow speed at normal drift settings.
  * 0.001 = strong sweep — rocket clearly carried by fluid currents.
  */
-const FLUID_CURRENT_K = 0.0006; // grid units → UV/s carry force per frame
+const FLUID_CURRENT_K = 0.002; // grid units → UV/s carry force per frame
 
 // Re-export for convenient access by sibling modules
 export { ROCKET_PHYSICS_FIDELITY } from "./rocketStore";

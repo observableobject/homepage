@@ -1457,7 +1457,7 @@ export function FluidScene() {
         //   Idle rocket (speed ≤ MIN_WAKE_SPEED) skips the pass entirely → zero injection.
         const WAKE_RADIUS_MIN  = 0.010;  // UV — tight wake at near-threshold speed
         const WAKE_RADIUS_MAX  = 0.032;  // UV — broad wake at full speed
-        const WAKE_FORCE_SCALE = 0.28;   // velocity (UV/s) → force (grid units/step) conversion
+        const WAKE_FORCE_SCALE = 0.55;   // velocity (UV/s) → force (grid units/step) conversion
         const MIN_WAKE_SPEED   = 0.003;  // UV/s — skip sub-threshold perturbations
         const MAX_SPEED_WAKE   = 0.9;    // UV/s — mirrors RocketOverlay MAX_SPEED
 
@@ -1614,10 +1614,10 @@ export function FluidScene() {
             const cg = acc.g / 255;
             const cb = acc.b / 255;
 
-            // Contrail radius scales with thrust magnitude (tiny for gentle push,
-            // wider plume at full throttle). Deliberately smaller than user injection.
-            const contrailRadius   = 0.006 + 0.006 * rocketState.thrustMagnitude;
-            const contrailStrength = 0.35  + 0.25  * rocketState.thrustMagnitude;
+            // Contrail radius + strength scale with thrust magnitude.
+            // Higher strength = more dye injected per frame = longer visible residence.
+            const contrailRadius   = 0.008 + 0.008 * rocketState.thrustMagnitude;
+            const contrailStrength = 0.65  + 0.30  * rocketState.thrustMagnitude;
 
             gl.uniform2f(gl.getUniformLocation(dyeProg, "u_center"),   nozzleX, nozzleY);
             gl.uniform3f(gl.getUniformLocation(dyeProg, "u_color"),    cr, cg, cb);

@@ -67,7 +67,10 @@ export const ROCKET_WIDTH_UV = 0.016;
  * Any module needing the nozzle world position should call
  * `getThrusterInjectionUV()` rather than duplicating this offset math.
  */
-export const NOZZLE_OFFSET_UV = 0.028; // UV — distance from centroid to nozzle exit
+// Nozzle exit is at ROCKET_LENGTH_UV (tail tip) + NOZZLE_H in UV coords.
+// BODY_HALF_LEN=32px + NOZZLE_H=8px = 40px from centroid. At ~800px viewport: 40/800≈0.05.
+// Using 0.055 places injection just past the nozzle bell for a clean plume origin.
+export const NOZZLE_OFFSET_UV = 0.055; // UV — distance from centroid to nozzle exit
 
 // ─── Sub-AC 5a: Thruster injection point ─────────────────────────────────────
 

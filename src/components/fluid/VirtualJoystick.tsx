@@ -228,10 +228,10 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
 
   const isActive = activeTouchId.current !== null;
 
-  const ringBorderColor = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.9 : 0.45})`;
-  const ringBg = `rgba(0, 0, 0, ${isActive ? 0.55 : 0.35})`;
-  const knobColor = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.95 : 0.55})`;
-  const knobBg = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.22 : 0.10})`;
+  const ringBorderColor = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.55 : 0.20})`;
+  const ringBg = `rgba(0, 0, 0, ${isActive ? 0.18 : 0.08})`;
+  const knobColor = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.70 : 0.30})`;
+  const knobBg = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.15 : 0.06})`;
 
   const [kx, ky] = knobOffset;
 
