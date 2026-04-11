@@ -59,8 +59,7 @@ export function MobileHUD({ onPalette }: MobileHUDProps) {
 
   const accent = PALETTE_ACCENTS[paletteIdx];
   const { r, g, b } = accent;
-  const accentFull = `rgba(${r}, ${g}, ${b}, 0.9)`;
-  const accentBorder = `rgba(${r}, ${g}, ${b}, 0.55)`;
+  const accentFull = `rgba(${r}, ${g}, ${b}, 0.85)`;
 
   return (
     <button
@@ -69,38 +68,33 @@ export function MobileHUD({ onPalette }: MobileHUDProps) {
       aria-label="Cycle palette (P key)"
       style={{
         position: "fixed",
-        top: "max(1rem, calc(env(safe-area-inset-top, 0px) + 0.75rem))",
-        left: "max(1rem, calc(env(safe-area-inset-left, 0px) + 0.75rem))",
+        top: "max(0.9rem, calc(env(safe-area-inset-top, 0px) + 0.65rem))",
+        left: "max(0.9rem, calc(env(safe-area-inset-left, 0px) + 0.65rem))",
         zIndex: 20,
-        width: 48,
-        height: 48,
-        borderRadius: 12,
-        border: `1.5px solid ${accentBorder}`,
-        background: "rgba(0, 0, 0, 0.50)",
-        backdropFilter: "blur(10px)",
-        WebkitBackdropFilter: "blur(10px)",
+        width: 36,
+        height: 36,
+        borderRadius: "50%",
+        border: "none",
+        background: `rgba(${r}, ${g}, ${b}, 0.18)`,
+        backdropFilter: "blur(8px)",
+        WebkitBackdropFilter: "blur(8px)",
         color: accentFull,
         display: "flex",
-        flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
-        gap: 2,
         cursor: "pointer",
         padding: 0,
         outline: "none",
         fontFamily: "ui-monospace, 'SF Mono', 'Cascadia Code', monospace",
-        transition: "border-color 0.35s ease, color 0.35s ease, transform 0.08s ease",
+        transition: "background 0.35s ease, color 0.35s ease, transform 0.08s ease",
         WebkitTapHighlightColor: "transparent",
         touchAction: "manipulation",
         userSelect: "none",
         pointerEvents: "auto",
       }}
     >
-      <span style={{ fontSize: 18, fontWeight: 700, lineHeight: 1, letterSpacing: "0.04em" }}>
+      <span style={{ fontSize: 14, fontWeight: 700, lineHeight: 1, letterSpacing: "0.04em" }}>
         P
-      </span>
-      <span style={{ fontSize: 9, lineHeight: 1, letterSpacing: "0.06em", opacity: 0.65, fontFamily: "system-ui, sans-serif" }}>
-        {paletteIdx + 1}
       </span>
     </button>
   );

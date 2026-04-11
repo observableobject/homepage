@@ -33,10 +33,10 @@ import {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /** Outer ring diameter in CSS pixels. */
-const RING_SIZE = 110;
+const RING_SIZE = 132;
 
 /** Inner knob diameter in CSS pixels. */
-const KNOB_SIZE = 42;
+const KNOB_SIZE = 50;
 
 /** Maximum knob travel from ring centre (px). Slightly less than ring radius
  *  so the knob never clips outside the ring border. */

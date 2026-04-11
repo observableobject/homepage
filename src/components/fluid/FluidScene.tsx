@@ -22,6 +22,7 @@ import {
   notifyPaletteChange,
   getPaletteIndex,
   PALETTE_COUNT,
+  PALETTE_ACCENTS,
 } from "@/lib/paletteStore";
 import type { PaletteIndex } from "@/lib/paletteStore";
 import {
@@ -1592,6 +1593,38 @@ export function FluidScene() {
             gl.uniform1f(gl.getUniformLocation(prog, "u_enabled"),     1.0);
             drawQuad(prog);
             swapPingPong(velocity);
+          }
+
+          // ── Exhaust contrail dye injection ────────────────────────────────
+          // Inject a small dye blob at the nozzle position each thrusting frame.
+          // The fluid advection naturally carries it away and the vorticity/
+          // confinement makes it swirl and dissipate — a free contrail effect.
+          {
+            const dyeProg = programs.dyeInject;
+            const dyeSrc  = getReadTarget(dye);
+            const dyeDst  = getWriteTarget(dye);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, dyeDst.fbo);
+            gl.useProgram(dyeProg);
+            bindTex(dyeProg, "u_dye", dyeSrc.texture, 0);
+
+            const { x: nozzleX, y: nozzleY } = getThrusterInjectionUV();
+            const acc = PALETTE_ACCENTS[paletteRef.current];
+            // Palette RGB is 0-255 — normalise to [0,1] for shader.
+            const cr = acc.r / 255;
+            const cg = acc.g / 255;
+            const cb = acc.b / 255;
+
+            // Contrail radius scales with thrust magnitude (tiny for gentle push,
+            // wider plume at full throttle). Deliberately smaller than user injection.
+            const contrailRadius   = 0.006 + 0.006 * rocketState.thrustMagnitude;
+            const contrailStrength = 0.35  + 0.25  * rocketState.thrustMagnitude;
+
+            gl.uniform2f(gl.getUniformLocation(dyeProg, "u_center"),   nozzleX, nozzleY);
+            gl.uniform3f(gl.getUniformLocation(dyeProg, "u_color"),    cr, cg, cb);
+            gl.uniform1f(gl.getUniformLocation(dyeProg, "u_radius"),   contrailRadius);
+            gl.uniform1f(gl.getUniformLocation(dyeProg, "u_strength"), contrailStrength);
+            drawQuad(dyeProg);
+            swapPingPong(dye);
           }
         }
       }

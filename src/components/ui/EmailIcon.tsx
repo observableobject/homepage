@@ -23,9 +23,22 @@ const MAILTO = "mailto:vince@vincentfrascello.com";
  * Color transitions mirror the simulation's 2-second palette cross-fade
  * so the icon feels synchronized with the chemistry.
  */
+function useTouchDevice(): boolean {
+  const [isTouch, setIsTouch] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(hover: none) and (pointer: coarse)");
+    setIsTouch(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setIsTouch(e.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, []);
+  return isTouch;
+}
+
 export function EmailIcon() {
   const [isHovered, setIsHovered] = useState(false);
   const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+  const isTouch = useTouchDevice();
 
   // Subscribe to palette changes from the simulation loop
   useEffect(() => {
@@ -64,9 +77,19 @@ export function EmailIcon() {
       onMouseLeave={handleMouseLeave}
       style={{
         position: "fixed",
-        bottom: "clamp(2rem, 5vh, 3.5rem)",
-        left: "50%",
-        transform: `translate(-50%, ${isHovered ? "-2px" : "0px"})`,
+        ...(isTouch
+          ? {
+              top: "max(0.9rem, calc(env(safe-area-inset-top, 0px) + 0.65rem))",
+              right: "max(0.9rem, calc(env(safe-area-inset-right, 0px) + 0.65rem))",
+              bottom: "auto",
+              left: "auto",
+              transform: isHovered ? "translateY(-2px)" : "none",
+            }
+          : {
+              bottom: "clamp(2rem, 5vh, 3.5rem)",
+              left: "50%",
+              transform: `translate(-50%, ${isHovered ? "-2px" : "0px"})`,
+            }),
         zIndex: 10,
         display: "flex",
         alignItems: "center",

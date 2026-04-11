@@ -144,7 +144,7 @@ const THRUST_ACCEL_PER_SEC = 0.15; // UV/s² — punchy acceleration, rockets fe
  * At 60 fps (dt ≈ 0.01667 s): factor ≈ 1 − 0.72 × 0.01667 ≈ 0.988 — matches
  * the original per-frame constant exactly.
  */
-const DRAG_COEFF = 0.03; // s⁻¹ — near-zero space drag; rocket maintains inertia
+const DRAG_COEFF = 0.18; // s⁻¹ — light space drag; rocket drifts to rest over ~15s
 
 /**
  * Extra drag coefficient applied when brakeActive is held (ArrowDown / joystick down).
