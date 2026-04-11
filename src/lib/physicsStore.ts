@@ -29,7 +29,7 @@ export interface PhysicsConstants {
 
 // Defaults matching the calibrated constants in RocketOverlay / rocketStore
 const DEFAULTS: Readonly<PhysicsConstants> = {
-  drag:     0.32,
+  drag:     0.5,
   thrust:   0.15,
   maxSpeed: 0.9,
   rotation: 0.055,
