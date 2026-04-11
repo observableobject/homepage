@@ -471,6 +471,17 @@ export interface RocketState {
    * Units: UV/s (same as vx, vy).
    */
   speed: number;
+
+  /**
+   * Fluid velocity X at the rocket's UV position, sampled from the velocity FBO.
+   * In simulation grid units — scaled by FLUID_CURRENT_K in RocketOverlay to UV/s.
+   * Updated every DENSITY_SAMPLE_INTERVAL frames. Zero until first sample.
+   */
+  fluidVx: number;
+  /**
+   * Fluid velocity Y at the rocket's UV position.
+   */
+  fluidVy: number;
 }
 
 // ─── Singleton state ──────────────────────────────────────────────────────────
@@ -501,6 +512,8 @@ export const rocketState: RocketState = {
   thrusterFacingX: 0,  // -sin(0) = 0
   thrusterFacingY: -1, // -cos(0) = -1
   speed: 0,
+  fluidVx: 0,
+  fluidVy: 0,
 };
 
 /**
@@ -530,6 +543,8 @@ export function spawnRocketRandom(): void {
   rocketState.thrusterFacingX = -rocketState.headingX;
   rocketState.thrusterFacingY = -rocketState.headingY;
   rocketState.speed = 0;
+  rocketState.fluidVx = 0;
+  rocketState.fluidVy = 0;
 }
 
 // ─── Joystick input (touch) ───────────────────────────────────────────────────

@@ -45,7 +45,7 @@ import {
  * Angular velocity in radians per frame (at 60 fps ≈ 2.5°/frame).
  * Feels snappy yet controllable — tweak here if rotation rate needs tuning.
  */
-const ANGULAR_VELOCITY = 0.044; // rad/frame  ≈ 2.5° @ 60 fps
+const ANGULAR_VELOCITY = 0.055; // rad/frame  ≈ 3.2° @ 60 fps
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -73,7 +73,7 @@ const TWO_PI = Math.PI * 2;
  *
  * Scaled by ROCKET_PHYSICS_FIDELITY so a single constant governs all coupling strength.
  */
-const PRESSURE_DRIFT_K = 0.004; // UV·texel / (frame · luma)
+const PRESSURE_DRIFT_K = 0.03; // UV·texel / (frame · luma) — fluid pressure clearly felt
 
 /**
  * Sub-AC 4c: Maximum pressure-force impulse magnitude in UV/s.
@@ -124,19 +124,19 @@ const PRESSURE_FADE_EDGE = 0.08; // fraction of luma range to attenuate over at 
  * UV space: 0→1 spans the full viewport width/height.
  * At MAX_SPEED=0.007 UV/frame, the rocket crosses the screen in ~2.4 s.
  */
-const THRUST_ACCEL = 0.00035; // UV/frame²
+const THRUST_ACCEL = 0.0025; // UV/frame²
 
 /**
  * Maximum rocket speed in UV-space units per second (frame-rate independent).
  * At 60 fps the rocket crosses the screen in ≈ 2.4 s.
  */
-const MAX_SPEED = 0.42; // UV/s  (≈ 0.007 UV/frame @ 60 fps)
+const MAX_SPEED = 0.9; // UV/s — higher top speed; rocket accelerates continuously
 
 /**
  * Thrust acceleration magnitude in UV-space units per second².
  * Rocket reaches MAX_SPEED in ≈ 0.33 s — punchy but controllable.
  */
-const THRUST_ACCEL_PER_SEC = 0.021; // UV/s²  (≈ 0.00035 UV/frame² @ 60 fps)
+const THRUST_ACCEL_PER_SEC = 0.15; // UV/s² — punchy acceleration, rockets feel powerful
 
 /**
  * Passive drag coefficient in continuous-time form.
@@ -144,7 +144,7 @@ const THRUST_ACCEL_PER_SEC = 0.021; // UV/s²  (≈ 0.00035 UV/frame² @ 60 fps)
  * At 60 fps (dt ≈ 0.01667 s): factor ≈ 1 − 0.72 × 0.01667 ≈ 0.988 — matches
  * the original per-frame constant exactly.
  */
-const DRAG_COEFF = 0.72; // s⁻¹ — passive deceleration rate
+const DRAG_COEFF = 0.03; // s⁻¹ — near-zero space drag; rocket maintains inertia
 
 /**
  * Extra drag coefficient applied when brakeActive is held (ArrowDown / joystick down).
@@ -161,6 +161,15 @@ const DRAG_COEFF = 0.72; // s⁻¹ — passive deceleration rate
  *   brake factor ≈ 1 − 3.6 × 0.01667 ≈ 0.94 — matches original BRAKE_DRAG.
  */
 const BRAKE_DRAG_COEFF = 3.6; // s⁻¹ — retro-thruster deceleration rate
+
+/**
+ * Fluid current carry force — how strongly the rocket is swept along by local fluid velocity.
+ * Fluid velocity is in simulation grid units; this scales it to a UV/s impulse.
+ * 0.0 = no current carry; rocket ignores fluid velocity entirely.
+ * 0.0004 = subtle sweep that matches visual flow speed at normal drift settings.
+ * 0.001 = strong sweep — rocket clearly carried by fluid currents.
+ */
+const FLUID_CURRENT_K = 0.0006; // grid units → UV/s carry force per frame
 
 // Re-export for convenient access by sibling modules
 export { ROCKET_PHYSICS_FIDELITY } from "./rocketStore";
@@ -500,6 +509,14 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
       rocketState.vx += fx * atten;
       rocketState.vy += fy * atten;
     }
+
+    // ── Fluid current carry force ──────────────────────────────────────────────
+    // Apply local fluid velocity as a direct carry force on the rocket.
+    // This makes the rocket visibly swim with fluid currents — high-velocity
+    // zones sweep it along, creating the feeling of floating IN the fluid.
+    // Scaled by ROCKET_PHYSICS_FIDELITY so the fidelity knob affects all coupling.
+    rocketState.vx += rocketState.fluidVx * FLUID_CURRENT_K * ROCKET_PHYSICS_FIDELITY * dt * 60;
+    rocketState.vy += rocketState.fluidVy * FLUID_CURRENT_K * ROCKET_PHYSICS_FIDELITY * dt * 60;
 
     // Clamp velocity magnitude to MAX_SPEED — prevents runaway acceleration
     // and keeps the rocket controllable at any frame rate.

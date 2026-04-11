@@ -1458,7 +1458,7 @@ export function FluidScene() {
         const WAKE_RADIUS_MAX  = 0.032;  // UV — broad wake at full speed
         const WAKE_FORCE_SCALE = 0.28;   // velocity (UV/s) → force (grid units/step) conversion
         const MIN_WAKE_SPEED   = 0.003;  // UV/s — skip sub-threshold perturbations
-        const MAX_SPEED_WAKE   = 0.42;   // UV/s — mirrors RocketOverlay MAX_SPEED
+        const MAX_SPEED_WAKE   = 0.9;    // UV/s — mirrors RocketOverlay MAX_SPEED
 
         // Sub-AC 5b: use precomputed speed scalar from rocketState (avoids sqrt hot-path)
         const rocketSpd = rocketState.speed;
@@ -1895,6 +1895,23 @@ export function FluidScene() {
           const twoStep = 2 * DENSITY_GRAD_STEP;
           rocketState.densityGradX = (lumaRight - lumaLeft) / twoStep;
           rocketState.densityGradY = (lumaUp    - lumaDown) / twoStep;
+
+          // ── Fluid velocity coupling: read velocity at rocket position ──────────
+          // Sample the velocity FBO (R=vx, G=vy) at the rocket's UV location.
+          // These raw simulation-unit values are stored in rocketState.fluidVx/vy
+          // and applied in RocketOverlay as a fluid-current drag/carry force.
+          {
+            const velReadFbo = getReadTarget(velocity).fbo;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, velReadFbo);
+            if (!densityPixBufRef.current || densityPixBufRef.current.length < 20) {
+              densityPixBufRef.current = new Float32Array(20);
+            }
+            const velBuf = densityPixBufRef.current;
+            gl.readPixels(tx, ty, 1, 1, gl.RGBA, gl.FLOAT, velBuf, 0);
+            // R=vx, G=vy — clamp to reasonable range to prevent runaway coupling
+            rocketState.fluidVx = Math.max(-50, Math.min(50, velBuf[0]));
+            rocketState.fluidVy = Math.max(-50, Math.min(50, velBuf[1]));
+          }
 
           // Restore viewport and unbind FBO before continuing.
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -2567,8 +2584,6 @@ export function FluidScene() {
       />
       {/* MicIndicator hidden — will be restored later */}
       <MobileHUD
-        onFaster={handleFaster}
-        onSlower={handleSlower}
         onPalette={handleCyclePalette}
       />
       {/* Rocket ship SVG overlay — spawns at random position on mount */}

@@ -22,7 +22,7 @@
  */
 
 import { useEffect, useRef, useCallback } from "react";
-import { joystickInput } from "./rocketStore";
+import { joystickInput, rocketState } from "./rocketStore";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -129,28 +129,34 @@ export function useRocketInput(): () => RocketInputSnapshot {
 
     const joyActive = joy.active;
 
-    // Center-tap: joystick is touched but knob is within the dead zone.
+    // Center-tap: joystick touched but knob within dead zone → brake gesture.
     const isCenterTap = joyActive && joy.magnitude <= JOY_DEAD;
 
-    const joyThrust = joyActive && joy.dy < -JOY_DEAD;
-    // Brake: explicit downward push OR center-tap (stop gesture).
-    const joyBrake  = joyActive && (joy.dy > JOY_DEAD || isCenterTap);
+    // Full 360°: any deflection beyond dead zone = thrust in that direction.
+    const joyThrust = joyActive && joy.magnitude > JOY_DEAD;
+    // Brake: center-tap only (no explicit down-push brake for 360° mode).
+    const joyBrake = joyActive && isCenterTap;
 
-    const joyRotate: -1 | 0 | 1 = joyActive
-      ? joy.dx < -JOY_DEAD ? -1
-      : joy.dx >  JOY_DEAD ?  1
-      : 0
-      : 0;
-
-    // Analog thrust magnitude: remap past-dead-zone upward deflection to [0,1].
-    // joyThrust guarantees -joy.dy > JOY_DEAD, so rawUp > JOY_DEAD.
+    // Auto-rotate toward joystick direction.
+    // joy.dx: +1=right (screen), joy.dy: +1=down (screen).
+    // Rocket angle convention: 0=up (+Y UV), clockwise-positive = atan2(sin, cos).
+    // Screen Y is flipped vs UV Y → target = atan2(joy.dx, -joy.dy).
+    let joyRotate: -1 | 0 | 1 = 0;
     let joyMagnitude = 0;
     if (joyThrust) {
-      const rawUp = -joy.dy; // positive: how far up the knob is pushed, ∈ (JOY_DEAD, 1]
-      // Linear remap: JOY_DEAD → 0, 1.0 → 1.0
-      joyMagnitude = (rawUp - JOY_DEAD) / (1.0 - JOY_DEAD);
-      // Clamp defensively (floating-point overshoot guard).
+      // Analog magnitude: remap [JOY_DEAD, 1] → [0, 1]
+      joyMagnitude = (joy.magnitude - JOY_DEAD) / (1.0 - JOY_DEAD);
       if (joyMagnitude > 1) joyMagnitude = 1;
+
+      // Target heading from joystick direction
+      const targetAngle = Math.atan2(joy.dx, -joy.dy);
+      // Angular error, reliably wrapped to [-π, π] via trig identity
+      const err = Math.atan2(
+        Math.sin(targetAngle - rocketState.angle),
+        Math.cos(targetAngle - rocketState.angle),
+      );
+      const ROT_DEADBAND = 0.08; // ~4.6° — ignore tiny errors
+      joyRotate = Math.abs(err) < ROT_DEADBAND ? 0 : err > 0 ? 1 : -1;
     }
 
     s.thrustActive    = k.up   || joyThrust;
