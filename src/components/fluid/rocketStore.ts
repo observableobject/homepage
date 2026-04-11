@@ -67,10 +67,27 @@ export const ROCKET_WIDTH_UV = 0.016;
  * Any module needing the nozzle world position should call
  * `getThrusterInjectionUV()` rather than duplicating this offset math.
  */
-// Nozzle exit is at ROCKET_LENGTH_UV (tail tip) + NOZZLE_H in UV coords.
-// BODY_HALF_LEN=32px + NOZZLE_H=8px = 40px from centroid. At ~800px viewport: 40/800≈0.05.
-// Using 0.055 places injection just past the nozzle bell for a clean plume origin.
-export const NOZZLE_OFFSET_UV = 0.055; // UV — distance from centroid to nozzle exit
+// ── Nozzle pixel geometry (must mirror RocketOverlay.tsx) ────────────────────
+// BODY_HALF_LEN=32px + NOZZLE_H=8px = 40px from centroid to nozzle bell exit.
+// Add NOZZLE_MARGIN_PX below that for a clean visual separation.
+const _BODY_HALF_LEN_PX = 32;
+const _NOZZLE_H_PX      = 8;
+const _NOZZLE_MARGIN_PX = 6; // extra px below nozzle bell before injection point
+
+/**
+ * Compute nozzle exit UV offset dynamically from the live viewport height.
+ * Converts the SVG pixel position of the nozzle exit into UV space so the
+ * exhaust origin always aligns with the rocket graphic regardless of viewport size.
+ *
+ * Called once per frame by getThrusterInjectionUV() — zero allocation.
+ */
+function _nozzleOffsetUV(): number {
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  return (_BODY_HALF_LEN_PX + _NOZZLE_H_PX + _NOZZLE_MARGIN_PX) / vh;
+}
+
+/** @deprecated kept for external callers that read this constant directly */
+export const NOZZLE_OFFSET_UV = 0.055;
 
 // ─── Sub-AC 5a: Thruster injection point ─────────────────────────────────────
 
@@ -102,12 +119,12 @@ export const NOZZLE_OFFSET_UV = 0.055; // UV — distance from centroid to nozzl
  */
 export function getThrusterInjectionUV(): { x: number; y: number } {
   const a = rocketState.angle;
-  // Exhaust direction = opposite to nose direction
-  const exhaustX = -Math.sin(a); // negative of nose X component
-  const exhaustY = -Math.cos(a); // negative of nose Y component
+  const exhaustX = -Math.sin(a);
+  const exhaustY = -Math.cos(a);
+  const offset = _nozzleOffsetUV();
   return {
-    x: rocketState.x + exhaustX * NOZZLE_OFFSET_UV,
-    y: rocketState.y + exhaustY * NOZZLE_OFFSET_UV,
+    x: rocketState.x + exhaustX * offset,
+    y: rocketState.y + exhaustY * offset,
   };
 }
 

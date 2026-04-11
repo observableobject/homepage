@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   subscribePalette,
   getPaletteIndex,
@@ -8,9 +8,14 @@ import {
   type PaletteIndex,
 } from "@/lib/paletteStore";
 
+/** Duration (ms) for a long press to be recognized. */
+const LONG_PRESS_MS = 2000;
+
 interface MobileHUDProps {
   /** Cycle to next palette (mirrors P key). */
   onPalette: () => void;
+  /** Toggle physics panel (2-second long press). */
+  onLongPress?: () => void;
 }
 
 function useTouchDevice(): boolean {
@@ -29,9 +34,13 @@ function useTouchDevice(): boolean {
  * MobileHUD — Touch-device palette control button, top-left.
  * Renders only on touch devices. Mirrors the P keyboard shortcut.
  */
-export function MobileHUD({ onPalette }: MobileHUDProps) {
+export function MobileHUD({ onPalette, onLongPress }: MobileHUDProps) {
   const isTouch = useTouchDevice();
   const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+
+  // Long-press tracking
+  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTriggered = useRef(false);
 
   useEffect(() => subscribePalette(setPaletteIdx), []);
 
@@ -61,10 +70,39 @@ export function MobileHUD({ onPalette }: MobileHUDProps) {
   const { r, g, b } = accent;
   const accentFull = `rgba(${r}, ${g}, ${b}, 0.85)`;
 
+  const handleTouchStart = () => {
+    longPressTriggered.current = false;
+    if (onLongPress) {
+      longPressTimer.current = setTimeout(() => {
+        longPressTriggered.current = true;
+        onLongPress();
+      }, LONG_PRESS_MS);
+    }
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimer.current !== null) {
+      clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+  };
+
+  const handleClick = () => {
+    // If long press fired, swallow the click — don't cycle palette.
+    if (longPressTriggered.current) {
+      longPressTriggered.current = false;
+      return;
+    }
+    onPalette();
+  };
+
   return (
     <button
       className="hud-btn"
-      onClick={onPalette}
+      onClick={handleClick}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={cancelLongPress}
+      onTouchCancel={cancelLongPress}
       aria-label="Cycle palette (P key)"
       style={{
         position: "fixed",

@@ -11,12 +11,13 @@ import {
   clearJoystickInput,
   rocketState,
   DENSITY_SAMPLE_INTERVAL,
-  ROCKET_PHYSICS_FIDELITY,
   getThrusterInjectionUV,
   getRocketBoundingSamples,
   BOUNDING_SAMPLE_COUNT,
   pressureSamples,
 } from "./rocketStore";
+import { physicsConstants, togglePhysicsPanel } from "@/lib/physicsStore";
+import { PhysicsPanel } from "./PhysicsPanel";
 import { useMicrophone } from "@/hooks/useMicrophone";
 import {
   notifyPaletteChange,
@@ -1472,8 +1473,8 @@ export function FluidScene() {
 
           // Scale rocket velocity (UV/s) by dt to get per-frame displacement,
           // then multiply by WAKE_FORCE_SCALE and ROCKET_PHYSICS_FIDELITY.
-          const wakeFx = rocketState.vx * dt * WAKE_FORCE_SCALE * ROCKET_PHYSICS_FIDELITY;
-          const wakeFy = rocketState.vy * dt * WAKE_FORCE_SCALE * ROCKET_PHYSICS_FIDELITY;
+          const wakeFx = rocketState.vx * dt * WAKE_FORCE_SCALE * physicsConstants.fidelity;
+          const wakeFy = rocketState.vy * dt * WAKE_FORCE_SCALE * physicsConstants.fidelity;
 
           const velSrc = getReadTarget(velocity);
           const velDst = getWriteTarget(velocity);
@@ -1528,7 +1529,7 @@ export function FluidScene() {
           // Each pass = one full-screen quad over 256×256 velocity tex (~65k frags).
           // Marginal cost ≈ +0.1 ms per frame — well within the 55fps hard floor.
 
-          const THRUSTER_BASE    = 0.012 * ROCKET_PHYSICS_FIDELITY; // grid units/step at full power
+          const THRUSTER_BASE    = 0.012 * physicsConstants.fidelity; // grid units/step at full power
           // Scale by analog magnitude: keyboard → 1.0 (full), joystick → [0,1] (proportional).
           const THRUSTER_FORCE   = THRUSTER_BASE * rocketState.thrustMagnitude;
           // Sub-AC 5c: cone ray radius scales with thrustMagnitude so a gentle nudge
@@ -1537,12 +1538,12 @@ export function FluidScene() {
           //   CONE_RAY_RADIUS_MAX (0.018 UV): broadest plume at full thrust (keyboard/full joystick)
           // At thrustMagnitude=0 the outer `if (rocketState.thrusting)` guard prevents entry,
           // so this scaling only operates over the active range [> 0, 1].
-          const CONE_RAY_RADIUS_MIN = 0.008;
-          const CONE_RAY_RADIUS_MAX = 0.018;
+          const CONE_RAY_RADIUS_MIN = 0.0092; // +15% wider
+          const CONE_RAY_RADIUS_MAX = 0.0207; // +15% wider
           const CONE_RAY_RADIUS  = CONE_RAY_RADIUS_MIN +
             (CONE_RAY_RADIUS_MAX - CONE_RAY_RADIUS_MIN) * rocketState.thrustMagnitude;
-          const CONE_HALF_ANGLE  = 0.30;   // rad ≈ 17° — half-width of exhaust cone
-          const CONE_SPREAD_DIST = 0.010;  // UV — wing splat centre offset along ray direction
+          const CONE_HALF_ANGLE  = 0.345;  // +15% wider cone (≈ 20°)
+          const CONE_SPREAD_DIST = 0.0115; // +15% wider wing offset
 
           // Sub-AC 5a: canonical nozzle UV — single source of truth from rocketStore.
           const { x: nozzleX, y: nozzleY } = getThrusterInjectionUV();
@@ -2548,6 +2549,8 @@ export function FluidScene() {
 
       if (e.code === "KeyP") {
         handleCyclePalette();
+      } else if (e.code === "KeyD") {
+        togglePhysicsPanel();
       } else if (e.code === "KeyF") {
         // AC-3: F key → increase drift speed (cap at max index)
         handleFaster();
@@ -2618,7 +2621,9 @@ export function FluidScene() {
       {/* MicIndicator hidden — will be restored later */}
       <MobileHUD
         onPalette={handleCyclePalette}
+        onLongPress={togglePhysicsPanel}
       />
+      <PhysicsPanel />
       {/* Rocket ship SVG overlay — spawns at random position on mount */}
       <RocketOverlay />
       {/* Virtual joystick — touch-only, hidden on desktop */}

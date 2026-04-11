@@ -29,8 +29,8 @@ import React, { useEffect, useRef, useCallback } from "react";
 import {
   rocketState,
   spawnRocketRandom,
-  ROCKET_PHYSICS_FIDELITY,
 } from "./rocketStore";
+import { physicsConstants } from "@/lib/physicsStore";
 import { useRocketInput } from "./useRocketInput";
 import {
   subscribePalette,
@@ -38,14 +38,6 @@ import {
   PALETTE_ACCENTS,
   type PaletteIndex,
 } from "@/lib/paletteStore";
-
-// ─── Rotation physics constant ────────────────────────────────────────────────
-
-/**
- * Angular velocity in radians per frame (at 60 fps ≈ 2.5°/frame).
- * Feels snappy yet controllable — tweak here if rotation rate needs tuning.
- */
-const ANGULAR_VELOCITY = 0.055; // rad/frame  ≈ 3.2° @ 60 fps
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -124,55 +116,12 @@ const PRESSURE_FADE_EDGE = 0.08; // fraction of luma range to attenuate over at 
  * UV space: 0→1 spans the full viewport width/height.
  * At MAX_SPEED=0.007 UV/frame, the rocket crosses the screen in ~2.4 s.
  */
-const THRUST_ACCEL = 0.0025; // UV/frame²
-
-/**
- * Maximum rocket speed in UV-space units per second (frame-rate independent).
- * At 60 fps the rocket crosses the screen in ≈ 2.4 s.
- */
-const MAX_SPEED = 0.9; // UV/s — higher top speed; rocket accelerates continuously
-
-/**
- * Thrust acceleration magnitude in UV-space units per second².
- * Rocket reaches MAX_SPEED in ≈ 0.33 s — punchy but controllable.
- */
-const THRUST_ACCEL_PER_SEC = 0.15; // UV/s² — punchy acceleration, rockets feel powerful
-
-/**
- * Passive drag coefficient in continuous-time form.
- * Applied as:  velocity *= exp(-DRAG_COEFF * dt)  ≈  velocity *= (1 − DRAG_COEFF * dt)
- * At 60 fps (dt ≈ 0.01667 s): factor ≈ 1 − 0.72 × 0.01667 ≈ 0.988 — matches
- * the original per-frame constant exactly.
- */
-const DRAG_COEFF = 0.18; // s⁻¹ — light space drag; rocket drifts to rest over ~15s
-
-/**
- * Extra drag coefficient applied when brakeActive is held (ArrowDown / joystick down).
- * Combines with DRAG_COEFF for retro-thruster braking.
- *
- * Formula applied each frame:
- *   velocity *= (1 − BRAKE_DRAG_COEFF * dt)
- *
- * This is heading-independent — the damping acts on the full velocity vector
- * regardless of which direction the rocket is pointing.  It decelerates the
- * rocket along its current travel path, not just along the nose direction.
- *
- * At 60 fps (dt ≈ 0.01667 s):
- *   brake factor ≈ 1 − 3.6 × 0.01667 ≈ 0.94 — matches original BRAKE_DRAG.
- */
-const BRAKE_DRAG_COEFF = 3.6; // s⁻¹ — retro-thruster deceleration rate
-
 /**
  * Fluid current carry force — how strongly the rocket is swept along by local fluid velocity.
  * Fluid velocity is in simulation grid units; this scales it to a UV/s impulse.
- * 0.0 = no current carry; rocket ignores fluid velocity entirely.
- * 0.0004 = subtle sweep that matches visual flow speed at normal drift settings.
- * 0.001 = strong sweep — rocket clearly carried by fluid currents.
+ * Not exposed in the physics panel — internal calibration constant.
  */
 const FLUID_CURRENT_K = 0.002; // grid units → UV/s carry force per frame
-
-// Re-export for convenient access by sibling modules
-export { ROCKET_PHYSICS_FIDELITY } from "./rocketStore";
 
 // ─── Rocket geometry constants ────────────────────────────────────────────────
 
@@ -389,7 +338,7 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
 
     if (rotateDir !== 0) {
       // Increment or decrement angle by angular velocity × dt (frame-rate independent)
-      let a = rocketState.angle + rotateDir * ANGULAR_VELOCITY * dt * 60;
+      let a = rocketState.angle + rotateDir * physicsConstants.rotation * dt * 60;
       // Wrap into [0, 2π] — modulo for negative angles handled explicitly
       a = ((a % TWO_PI) + TWO_PI) % TWO_PI;
       rocketState.angle = a;
@@ -409,8 +358,8 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     if (thrustActive) {
       const a = rocketState.angle;
       const scale = thrustMagnitude; // ∈ [0, 1]; 1.0 for keyboard
-      rocketState.vx += Math.sin(a) * THRUST_ACCEL_PER_SEC * dt * scale;
-      rocketState.vy += Math.cos(a) * THRUST_ACCEL_PER_SEC * dt * scale;
+      rocketState.vx += Math.sin(a) * physicsConstants.thrust * dt * scale;
+      rocketState.vy += Math.cos(a) * physicsConstants.thrust * dt * scale;
     }
 
     // ── Sub-AC 2c-ii: Brake damping ────────────────────────────────────
@@ -426,8 +375,8 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     // its current travel direction regardless of which way the nose points.
     // This lets a player point away from their travel vector and brake
     // into a curve, which feels physically plausible.
-    const passiveDrag = 1 - DRAG_COEFF * dt;
-    const brakeDamp   = brakeActive ? (1 - BRAKE_DRAG_COEFF * dt) : 1;
+    const passiveDrag = 1 - physicsConstants.drag * dt;
+    const brakeDamp   = brakeActive ? (1 - physicsConstants.brakeDrag * dt) : 1;
     const totalDamp   = passiveDrag * brakeDamp;
 
     rocketState.vx *= totalDamp;
@@ -473,7 +422,7 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     {
       // Raw scale: PRESSURE_DRIFT_K normalises gradient amplitude (luma/texel
       // → UV/s), × dt × 60 converts to per-frame impulse at any frame rate.
-      const driftScale = PRESSURE_DRIFT_K * ROCKET_PHYSICS_FIDELITY * dt * 60;
+      const driftScale = PRESSURE_DRIFT_K * physicsConstants.fidelity * dt * 60;
 
       // Uncapped force components (UV/frame)
       let fx = -driftScale * rocketState.densityGradX;
@@ -483,7 +432,7 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
       // Cap = MAX_PRESSURE_IMPULSE × FIDELITY × dt  (UV/frame)
       // Scales with FIDELITY so the constant remains a meaningful knob.
       // When FIDELITY=0 the cap is 0 → force zeroed (coupling fully disabled).
-      const forceCap = MAX_PRESSURE_IMPULSE * ROCKET_PHYSICS_FIDELITY * dt;
+      const forceCap = MAX_PRESSURE_IMPULSE * physicsConstants.fidelity * dt;
       const fMag2 = fx * fx + fy * fy;
       if (fMag2 > forceCap * forceCap && fMag2 > 0) {
         const inv = forceCap / Math.sqrt(fMag2);
@@ -515,14 +464,14 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     // This makes the rocket visibly swim with fluid currents — high-velocity
     // zones sweep it along, creating the feeling of floating IN the fluid.
     // Scaled by ROCKET_PHYSICS_FIDELITY so the fidelity knob affects all coupling.
-    rocketState.vx += rocketState.fluidVx * FLUID_CURRENT_K * ROCKET_PHYSICS_FIDELITY * dt * 60;
-    rocketState.vy += rocketState.fluidVy * FLUID_CURRENT_K * ROCKET_PHYSICS_FIDELITY * dt * 60;
+    rocketState.vx += rocketState.fluidVx * FLUID_CURRENT_K * physicsConstants.fidelity * dt * 60;
+    rocketState.vy += rocketState.fluidVy * FLUID_CURRENT_K * physicsConstants.fidelity * dt * 60;
 
     // Clamp velocity magnitude to MAX_SPEED — prevents runaway acceleration
     // and keeps the rocket controllable at any frame rate.
     const spd = Math.sqrt(rocketState.vx * rocketState.vx + rocketState.vy * rocketState.vy);
-    if (spd > MAX_SPEED) {
-      const inv = MAX_SPEED / spd;
+    if (spd > physicsConstants.maxSpeed) {
+      const inv = physicsConstants.maxSpeed / spd;
       rocketState.vx *= inv;
       rocketState.vy *= inv;
     }
