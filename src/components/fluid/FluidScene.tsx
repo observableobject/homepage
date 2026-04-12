@@ -7,6 +7,7 @@ import { MobileHUD } from "./MobileHUD";
 import { RocketOverlay } from "./RocketOverlay";
 import { WarpCanvas, WarpCanvasHandle } from "./WarpCanvas";
 import { LandmarkCanvas } from "./LandmarkCanvas";
+import { RadarOverlay } from "./RadarOverlay";
 import { OverlayGLCanvas, OverlayGLCanvasHandle } from "./OverlayGLCanvas";
 import { VirtualJoystick } from "./VirtualJoystick";
 import {
@@ -3874,6 +3875,13 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         internally to sector-entry events — no FluidScene state required.
       */}
       <LandmarkCanvas />
+      {/*
+        AC 9: Radar overlay — directional arrow HUD.
+        z-index 20: above landmark canvas (5) and rocket (10), below warp canvas (30)
+        and dock overlay (50). Hidden automatically during warp and content viewing.
+        Arrows point toward content sectors via shortest wrapped path on 5×5 grid.
+      */}
+      <RadarOverlay />
       {/* Rocket ship SVG overlay — spawns at random position on mount */}
       <RocketOverlay />
       {/*
