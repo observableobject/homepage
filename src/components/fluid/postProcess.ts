@@ -101,6 +101,147 @@ void main() {
 }
 `;
 
+/**
+ * Radial blur composite fragment shader — multi-sample zoom/speed blur.
+ *
+ * Samples the scene texture SAMPLE_COUNT times along the radial distortion
+ * vector that points outward from the screen centre to the current fragment.
+ * Accumulated weighted samples produce a "zoom into the wormhole" smear
+ * whose intensity scales with u_effect (the warp transition weight) and
+ * with the fragment's distance from screen centre.
+ *
+ * ─── Algorithm ────────────────────────────────────────────────────────────────
+ *
+ *   centre    = vec2(0.5, 0.5)               — screen centre in UV space
+ *   delta     = v_uv − centre                — outward radial vector
+ *   dist      = length(delta)                — scalar distance from centre
+ *
+ *   blurStrength = u_effect × dist × BLUR_SCALE
+ *     ↑ u_effect 0→1 drives overall intensity; dist makes edges blur more
+ *       than the centre, preserving a focused "eye" in the wormhole core.
+ *
+ *   For i in [0, SAMPLE_COUNT):
+ *     t         = float(i) / float(SAMPLE_COUNT − 1)    — [0, 1]
+ *     sampleUV  = v_uv − delta × t × blurStrength       — step toward centre
+ *     weight    = exp(−t × WEIGHT_DECAY)                — exponential falloff
+ *
+ *   blurred = Σ(texture(u_scene, sampleUV) × weight) / Σweight
+ *
+ *   fragColor = mix(passthrough, blurred, u_effect)
+ *
+ * ─── Design decisions ─────────────────────────────────────────────────────────
+ *
+ *   SAMPLE_COUNT 12 — balances quality vs fragment cost on mobile GPUs.
+ *     Visible banding at <8; diminishing returns above 16.  12 gives a
+ *     smooth continuous smear on MacBook Chrome and iPhone Safari.
+ *
+ *   BLUR_SCALE 1.8 — empirically tuned.  At u_effect=1.0 and dist=0.5
+ *     (screen edge), blurStrength = 0.9 UV units, sampling nearly halfway
+ *     across the screen.  Produces dramatic warp-speed stretch without
+ *     aliasing on typical content.
+ *
+ *   WEIGHT_DECAY 3.0 — exponential, biased toward the anchor sample at t=0
+ *     (the fragment's own pixel).  Preserves near-pixel sharpness while the
+ *     long tail of attenuated samples adds the motion blur smear.
+ *
+ *   sampleUV clamped to [0,1] — prevents UV wrap-around artefacts on border
+ *     fragments.  Clamping to edge (rather than wrapping) produces a natural
+ *     "pull-in" look as the wormhole stretches the frame edges inward.
+ *
+ *   u_effect 0→1 blend — when u_effect=0 the mix() collapses to passthrough,
+ *     so this shader is a drop-in replacement for COMPOSITE_FRAG_SRC that
+ *     adds zero visual change until the warp transition fires.
+ *
+ * ─── Uniforms ─────────────────────────────────────────────────────────────────
+ *
+ *   u_scene   — scene texture from Pass 1 (same as COMPOSITE_FRAG_SRC)
+ *   u_time    — elapsed seconds (unused; declared for interface parity)
+ *   u_res     — physical pixel resolution (unused; declared for parity)
+ *   u_effect  — warp blend weight [0=passthrough, 1=full radial blur]
+ *
+ * ─── Usage ────────────────────────────────────────────────────────────────────
+ *
+ *   // Create a radial-blur composite program (once, at init):
+ *   const blurProg = createPostProcessCompositeProgram(gl, RADIAL_BLUR_FRAG_SRC);
+ *
+ *   // During warp transition, drive u_effect from 0→1→0:
+ *   renderPostProcessComposite(gl, blurProg, quad, sceneTex, w, h, t, warpT);
+ *                                                                      ↑
+ *                                                              effectWeight ∈ [0,1]
+ */
+export const RADIAL_BLUR_FRAG_SRC = /* glsl */ `#version 300 es
+precision highp float;
+
+in  vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_scene;    // full-scene colour capture from Pass 1
+uniform float     u_time;     // elapsed seconds (declared for interface parity)
+uniform vec2      u_res;      // physical pixel resolution (declared for parity)
+uniform float     u_effect;   // warp blend weight [0=passthrough, 1=full blur]
+
+// ── Tuning constants ──────────────────────────────────────────────────────────
+
+// Total number of texture samples per fragment along the blur ray.
+// Range 8–16 gives good quality; 12 balances quality vs mobile GPU cost.
+const int   SAMPLE_COUNT = 12;
+
+// Maximum blur extent scalar.  At u_effect=1 and dist=0.5 (screen edge),
+// blurStrength = BLUR_SCALE × 0.5 UV units of radial smear.
+const float BLUR_SCALE   = 1.8;
+
+// Exponential decay rate for sample weights.
+// Higher → more weight on the anchor sample; lower → flatter, ghostier blur.
+const float WEIGHT_DECAY = 3.0;
+
+void main() {
+  // ── 1. Compute radial distortion vector ──────────────────────────────────────
+  // Screen centre in UV space.  The warp effect draws everything toward [0.5,0.5].
+  const vec2 centre = vec2(0.5, 0.5);
+
+  // Outward radial direction from screen centre to this fragment.
+  vec2  delta = v_uv - centre;
+  float dist  = length(delta);
+
+  // ── 2. Compute per-fragment blur strength ────────────────────────────────────
+  // Scale by u_effect (warp animation weight) and fragment distance from centre
+  // so the core of the wormhole stays focused while edges stretch outward.
+  float blurStrength = u_effect * dist * BLUR_SCALE;
+
+  // ── 3. Multi-sample accumulation along the radial ray ────────────────────────
+  vec4  accumColor  = vec4(0.0);
+  float totalWeight = 0.0;
+
+  for (int i = 0; i < SAMPLE_COUNT; i++) {
+    // Parametric position along the blur ray: 0 = fragment, 1 = toward centre.
+    float t = float(i) / float(SAMPLE_COUNT - 1);
+
+    // Step sample UV backward along the radial vector (toward screen centre).
+    // blurStrength = 0 collapses all samples onto v_uv (passthrough behaviour).
+    vec2 sampleUV = v_uv - delta * (t * blurStrength);
+
+    // Clamp to [0,1] — prevents UV wrap-around artefacts on border fragments.
+    sampleUV = clamp(sampleUV, 0.0, 1.0);
+
+    // Exponential weight biased toward the anchor sample (t=0, the fragment
+    // itself).  This preserves near-pixel detail while adding the smear trail.
+    float weight = exp(-t * WEIGHT_DECAY);
+
+    accumColor  += texture(u_scene, sampleUV) * weight;
+    totalWeight += weight;
+  }
+
+  // ── 4. Normalise accumulated samples ─────────────────────────────────────────
+  vec4 blurred = accumColor / max(totalWeight, 1e-5);
+
+  // ── 5. Blend passthrough ↔ blurred by u_effect ────────────────────────────────
+  // u_effect = 0 → pure passthrough (no warp active)
+  // u_effect = 1 → full radial blur (peak warp transition)
+  vec4 passthrough = texture(u_scene, v_uv);
+  fragColor = mix(passthrough, blurred, clamp(u_effect, 0.0, 1.0));
+}
+`;
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 /**
