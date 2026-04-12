@@ -76,6 +76,48 @@ export const KNOB_DOT_OPACITY_IDLE = 0.7;
 /** Inner knob dot opacity when a touch is active. */
 export const KNOB_DOT_OPACITY_ACTIVE = 1.0;
 
+// ─── Pure delta computation ───────────────────────────────────────────────────
+
+/**
+ * computeJoystickDelta — Pure function (no DOM dependency).
+ *
+ * Given the ring centre coordinates (cx, cy), a pointer/touch position
+ * (clientX, clientY), and the maximum travel radius (defaults to MAX_TRAVEL),
+ * returns the clamped pixel displacement and normalised direction vector.
+ *
+ * Return tuple: [rawX, rawY, normX, normY]
+ *   rawX / rawY — pixel offset from centre, magnitude ≤ maxTravel
+ *   normX / normY — normalised to [-1, +1]; +x = right, +y = down
+ *
+ * Exported for unit-testing in a Node environment (no DOM required).
+ */
+export function computeJoystickDelta(
+  ringCenterX: number,
+  ringCenterY: number,
+  clientX: number,
+  clientY: number,
+  maxTravel: number = MAX_TRAVEL
+): [number, number, number, number] {
+  let rawX = clientX - ringCenterX;
+  let rawY = clientY - ringCenterY;
+
+  // Clamp to circle of radius maxTravel.
+  const dist = Math.sqrt(rawX * rawX + rawY * rawY);
+  if (dist > maxTravel) {
+    const scale = maxTravel / dist;
+    rawX *= scale;
+    rawY *= scale;
+  }
+
+  // Guard: if maxTravel is 0 (degenerate ring), return zero vector.
+  if (maxTravel === 0) return [0, 0, 0, 0];
+
+  const normX = rawX / maxTravel; // [-1, +1]  (+x = right)
+  const normY = rawY / maxTravel; // [-1, +1]  (+y = screen-down)
+
+  return [rawX, rawY, normX, normY];
+}
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface VirtualJoystickProps {
@@ -100,6 +142,9 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
 
   // Tracks active touch identifier to ignore secondary touches.
   const activeTouchId = useRef<number | null>(null);
+
+  // Tracks active pointer ID for pointer-event path (mouse/pen/touch via Pointer API).
+  const activePointerId = useRef<number | null>(null);
 
   // Ring element ref — used to read ring centre for delta calculation.
   const ringRef = useRef<HTMLDivElement>(null);
@@ -139,8 +184,8 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
   // ─── Touch handlers ──────────────────────────────────────────────────────
 
   /**
-   * Compute normalised (dx, dy) from a touch clientX/Y relative to ring centre.
-   * Clamps magnitude to MAX_TRAVEL, normalises to [-1, +1].
+   * Compute normalised (dx, dy) from a pointer/touch clientX/Y relative to ring centre.
+   * Delegates to the exported pure function `computeJoystickDelta`.
    */
   const computeDelta = useCallback(
     (clientX: number, clientY: number): [number, number, number, number] => {
@@ -151,21 +196,7 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
 
-      let rawX = clientX - cx;
-      let rawY = clientY - cy;
-
-      // Clamp to circle of radius MAX_TRAVEL
-      const dist = Math.sqrt(rawX * rawX + rawY * rawY);
-      if (dist > MAX_TRAVEL) {
-        const scale = MAX_TRAVEL / dist;
-        rawX *= scale;
-        rawY *= scale;
-      }
-
-      const normX = rawX / MAX_TRAVEL; // [-1, +1]
-      const normY = rawY / MAX_TRAVEL; // [-1, +1]  (+y = down = screen down)
-
-      return [rawX, rawY, normX, normY];
+      return computeJoystickDelta(cx, cy, clientX, clientY, MAX_TRAVEL);
     },
     []
   );
@@ -233,6 +264,50 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
     [onRelease]
   );
 
+  // ─── Pointer event handlers ───────────────────────────────────────────────
+  // Pointer Events API unifies mouse, touch, and pen input.  Used alongside
+  // touch handlers so both code paths are available; the ring's `touch-action:
+  // none` style prevents duplicate events on browsers that fire both.
+
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      // Only track the first pointer; ignore additional contacts.
+      if (activePointerId.current !== null) return;
+
+      // Capture the pointer so pointermove/pointerup fire even if the finger
+      // or cursor leaves the element boundary.
+      (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+
+      activePointerId.current = e.pointerId;
+
+      const [rawX, rawY, normX, normY] = computeDelta(e.clientX, e.clientY);
+      setKnobOffset([rawX, rawY]);
+      onMove(normX, normY);
+    },
+    [computeDelta, onMove]
+  );
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activePointerId.current !== e.pointerId) return;
+
+      const [rawX, rawY, normX, normY] = computeDelta(e.clientX, e.clientY);
+      setKnobOffset([rawX, rawY]);
+      onMove(normX, normY);
+    },
+    [computeDelta, onMove]
+  );
+
+  const handlePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activePointerId.current !== e.pointerId) return;
+      activePointerId.current = null;
+      setKnobOffset([0, 0]);
+      onRelease();
+    },
+    [onRelease]
+  );
+
   // ─── Render ──────────────────────────────────────────────────────────────
 
   // Only render on touch devices.
@@ -274,6 +349,10 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         style={{
           position: "relative",
           width: RING_SIZE,
