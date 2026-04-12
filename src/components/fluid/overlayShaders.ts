@@ -1614,3 +1614,521 @@ export function buildDissolveProgram(
 
   return { program, attribs, uniforms, isWebGL2 };
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ─── Composite fluid-dissolve mask shader  (Sub-AC 2a-iii-A) ─────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// Samples the live fluid simulation dye (color) buffer and computes a per-pixel
+// alpha mask driven by ink-dispersal density thresholds.
+//
+// ## Design rationale
+//
+// The basic dissolve shader (DISSOLVE_FRAG_SRC_300) uses only a geometric radial
+// wave-front plus fBm turbulence — it looks good but is entirely decoupled from
+// the fluid simulation.  This shader goes one step further:
+//
+//   1. Sample the fluid dye texture at the fragment UV → raw ink RGB.
+//   2. Compute ink "density" as the luminance of that sample.
+//   3. Sweep a soft threshold from 1→0 as u_dissolve increases from 0→1.
+//      Pixels whose density exceeds the threshold become opaque first —
+//      the content view literally _emerges_ from the fluid ink patterns.
+//   4. A geometric radial fallback (identical math to the basic dissolve) ensures
+//      full-screen coverage at u_dissolve = 1 even for ink-sparse areas.
+//   5. Final alpha = max(inkMask, geoFallback) — ink drives the organic shape
+//      while geometry guarantees no gaps at full dissolve.
+//
+// ## Ink-density threshold sweep
+//
+//   inkDensity = dot(dyeRGB, vec3(0.299, 0.587, 0.114))   // perceptual luminance
+//   threshold  = 1.0 - u_dissolve                          // sweeps 1→0
+//   inkAlpha   = smoothstep(threshold - DENSITY_EDGE,
+//                           threshold + DENSITY_EDGE,
+//                           inkDensity)
+//
+//   At u_dissolve = 0: threshold = 1 → all densities below → alpha = 0 everywhere.
+//   At u_dissolve = 1: threshold = 0 → all densities above → alpha = 1 everywhere.
+//   In between: ink-dense pixels cross the threshold first, matching the organic
+//   flow patterns of the fluid simulation.
+//
+// ## Geometry fallback
+//
+//   Mirrors DISSOLVE_FRAG_SRC_300 radial wave-front; same EDGE_W / fBm turbulence.
+//   Composited as:  alpha = max(inkAlpha, geoAlpha)
+//
+// ## Edge shimmer
+//   Applied at the ink-density threshold crossing to reinforce the fluid aesthetic.
+//   Peaks when inkDensity ≈ threshold (transition zone), fades elsewhere.
+//
+// ## Uniforms
+//
+//   u_dye         — fluid simulation dye texture (RGBA; luminance = ink density)
+//   u_dock_origin — wave-front origin in UV [0,1]² (rocket's dock position)
+//   u_dissolve    — dissolve progress ∈ [0.0, 1.0]
+//   u_time        — elapsed seconds (edge shimmer animation)
+//   u_resolution  — physical canvas dimensions (width, height) in pixels
+//   u_progress    — standard overlay uniform (not used; declared for interface parity)
+//
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Composite fluid-dissolve mask shader — WebGL2 / GLSL 300 es.
+ *
+ * Samples the fluid simulation dye buffer and computes per-pixel alpha mask
+ * values based on ink-dispersal density thresholds.
+ *
+ * @see FluidDissolveProgramHandle, buildFluidDissolveProgram
+ */
+export const FLUID_DISSOLVE_FRAG_SRC_300 = /* glsl */ `#version 300 es
+precision highp float;
+
+in  vec2 v_uv;
+out vec4 outColor;
+
+// ── Standard overlay uniforms ─────────────────────────────────────────────────
+uniform float     u_time;
+uniform vec2      u_resolution;
+uniform float     u_progress;   // declared for interface parity; not used directly
+
+// ── Composite dissolve uniforms ───────────────────────────────────────────────
+/** Fluid simulation dye texture — RGBA; RGB encodes ink colour, luminance = density. */
+uniform sampler2D u_dye;
+/** Wave-front origin in UV [0,1]² (rocket's normalised screen position). */
+uniform vec2      u_dock_origin;
+/** Dissolve progress ∈ [0.0, 1.0].  0 = nothing visible; 1 = full screen. */
+uniform float     u_dissolve;
+
+// ── Tuning constants ──────────────────────────────────────────────────────────
+// Soft edge half-width for the ink-density threshold crossing.
+const float DENSITY_EDGE = 0.06;
+// Soft edge half-width for the geometric radial fallback (matches basic dissolve).
+const float GEO_EDGE_W   = 0.055;
+// How strongly the ink-density channel biases the mask relative to geometry.
+// 1.0 = pure ink-driven; 0.0 = pure geometric.  Values in [0.6, 1.0] are ideal.
+const float INK_BLEND_WEIGHT = 0.85;
+
+// ── Value noise helpers (no texture required) ─────────────────────────────────
+
+float _hash(vec2 p) {
+  p  = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float _vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(_hash(i),                  _hash(i + vec2(1.0, 0.0)), f.x),
+    mix(_hash(i + vec2(0.0, 1.0)), _hash(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+// 3-octave fractional Brownian motion for organic turbulence.
+float _fbm(vec2 p) {
+  float v   = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 3; i++) {
+    v   += amp * _vnoise(p);
+    p   *= 2.0;
+    p   += vec2(5.2 * float(i + 1), 1.3 * float(i + 1));
+    amp *= 0.5;
+  }
+  return v;
+}
+
+void main() {
+  // ── 1. Sample fluid dye buffer — compute ink density ─────────────────────────
+  // The dye texture stores the ink colour as an RGBA32F float texture from the
+  // fluid solver.  We read RGB, compute perceptual luminance → ink density ∈ [0,1].
+  vec3  dyeColor   = texture(u_dye, v_uv).rgb;
+  float inkDensity = dot(dyeColor, vec3(0.299, 0.587, 0.114));
+
+  // Boost low densities slightly so sparse ink still contributes a visible mask.
+  // pow(x, 0.7) maps the density through a gentle gamma lift.
+  inkDensity = clamp(pow(inkDensity, 0.7), 0.0, 1.0);
+
+  // ── 2. Ink-density threshold sweep ───────────────────────────────────────────
+  // threshold sweeps from 1.0 → 0.0 as u_dissolve increases.
+  // Pixels where inkDensity > threshold become opaque: content emerges from ink.
+  float threshold = 1.0 - u_dissolve;
+  float inkAlpha  = smoothstep(
+    threshold - DENSITY_EDGE,   // below this density → transparent (ink below threshold)
+    threshold + DENSITY_EDGE,   // above this density → opaque    (ink above threshold)
+    inkDensity
+  );
+
+  // ── 3. Geometric radial fallback ─────────────────────────────────────────────
+  // Identical wave-front to the basic dissolve shader.  Guarantees full coverage
+  // at u_dissolve = 1 even in areas with zero ink (e.g. fresh sector with no dye).
+  float aspect     = u_resolution.x / u_resolution.y;
+  vec2  delta      = (v_uv - u_dock_origin) * vec2(aspect, 1.0);
+  float dist       = length(delta);
+  float turb       = (_fbm(v_uv * 5.0 + u_time * 0.22) - 0.5) * 0.08;
+  float maxDist    = length(vec2(aspect, 1.0));
+  float waveFront  = u_dissolve * (maxDist + GEO_EDGE_W);
+  float distTurb   = dist - turb;
+  float geoAlpha   = smoothstep(
+    waveFront + GEO_EDGE_W,
+    waveFront - GEO_EDGE_W,
+    distTurb
+  );
+
+  // ── 4. Composite: ink-driven primary, geometry as fallback ────────────────────
+  // INK_BLEND_WEIGHT controls how much the ink channel drives the result.
+  // At full weight the organic ink patterns dominate; geometry fills in the rest.
+  float blendedInk = mix(geoAlpha, inkAlpha, INK_BLEND_WEIGHT);
+  float alpha      = max(blendedInk, geoAlpha);
+
+  // ── 5. Edge shimmer at the ink-density threshold crossing ─────────────────────
+  // Shimmer peaks when inkDensity ≈ threshold (the "tide line" of the dissolve).
+  // Uses the same quadratic-peak formula as the basic dissolve.
+  float inkEdgeProx  = abs(inkDensity - threshold) / max(DENSITY_EDGE, 0.001);
+  float inkEdgeAlpha = (1.0 - clamp(inkEdgeProx, 0.0, 1.0));
+  inkEdgeAlpha       = inkEdgeAlpha * inkEdgeAlpha;
+
+  // Modulate shimmer by mid-transition weight and time-animated sparkle.
+  float sparkle      = 0.5 + 0.5 * sin(inkDensity * 18.0 + u_time * 3.0);
+  float shimmerStr   = inkEdgeAlpha * u_dissolve * (1.0 - u_dissolve) * 4.0 * sparkle;
+  shimmerStr         = clamp(shimmerStr, 0.0, 1.0);
+
+  // Dye-tinted shimmer: let the ink colour bleed into the dissolve edge glow.
+  vec3 dyeAccent   = mix(vec3(0.80, 0.92, 1.00), dyeColor, 0.4);
+  vec3 shimmerCol  = dyeAccent * shimmerStr;
+
+  // ── 6. Final alpha incorporating shimmer boost ────────────────────────────────
+  float totalAlpha = clamp(alpha + inkEdgeAlpha * 0.35, 0.0, 1.0);
+
+  // Near-black fill tinted lightly toward the dye accent colour.
+  vec3 fillCol = mix(vec3(0.01, 0.01, 0.02), dyeColor * 0.06, 0.5) * alpha;
+  vec3 colour  = fillCol + shimmerCol;
+
+  // Premultiplied alpha output (GPU blends correctly with ONE_MINUS_SRC_ALPHA).
+  outColor = vec4(colour * totalAlpha, totalAlpha);
+}
+`;
+
+// ─── GLSL fluid-dissolve mask shader — WebGL1 fallback (GLSL ES 1.0) ──────────
+
+/**
+ * Composite fluid-dissolve mask shader — WebGL1 / GLSL ES 1.0 fallback.
+ *
+ * Functionally identical to FLUID_DISSOLVE_FRAG_SRC_300.  Uses `varying`,
+ * `gl_FragColor`, and loop-unrolled fBm to maximise WebGL1 driver compatibility
+ * (Safari ≤ 14, older Android WebViews).
+ *
+ * Differences from the 300 es variant:
+ *   - `varying vec2 v_uv`            instead of `in vec2 v_uv`
+ *   - `gl_FragColor`                 instead of named output `outColor`
+ *   - `texture2D()`                  instead of `texture()`
+ *   - Loop-unrolled 3-octave fBm     (avoids for-loop rejection on some drivers)
+ *
+ * @see FLUID_DISSOLVE_FRAG_SRC_300 for full algorithm documentation.
+ */
+export const FLUID_DISSOLVE_FRAG_SRC_100 = /* glsl */ `
+precision highp float;
+
+varying vec2 v_uv;
+
+uniform float     u_time;
+uniform vec2      u_resolution;
+uniform float     u_progress;
+
+uniform sampler2D u_dye;
+uniform vec2      u_dock_origin;
+uniform float     u_dissolve;
+
+const float DENSITY_EDGE     = 0.06;
+const float GEO_EDGE_W       = 0.055;
+const float INK_BLEND_WEIGHT = 0.85;
+
+float _hash(vec2 p) {
+  p  = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float _vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(_hash(i),                  _hash(i + vec2(1.0, 0.0)), f.x),
+    mix(_hash(i + vec2(0.0, 1.0)), _hash(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+// Loop-unrolled 3-octave fBm — avoids for-loops that some WebGL1 drivers reject.
+float _fbm(vec2 p) {
+  float v = 0.0;
+  v += 0.500 * _vnoise(p);
+  p  = p * 2.0 + vec2(5.2, 1.3);
+  v += 0.250 * _vnoise(p);
+  p  = p * 2.0 + vec2(10.4, 2.6);
+  v += 0.125 * _vnoise(p);
+  return v;
+}
+
+void main() {
+  // 1. Sample fluid dye buffer — ink density
+  vec3  dyeColor   = texture2D(u_dye, v_uv).rgb;
+  float inkDensity = dot(dyeColor, vec3(0.299, 0.587, 0.114));
+  inkDensity = clamp(pow(inkDensity, 0.7), 0.0, 1.0);
+
+  // 2. Ink-density threshold sweep
+  float threshold = 1.0 - u_dissolve;
+  float inkAlpha  = smoothstep(
+    threshold - DENSITY_EDGE,   // below this density → transparent
+    threshold + DENSITY_EDGE,   // above this density → opaque
+    inkDensity
+  );
+
+  // 3. Geometric radial fallback
+  float aspect    = u_resolution.x / u_resolution.y;
+  vec2  delta     = (v_uv - u_dock_origin) * vec2(aspect, 1.0);
+  float dist      = length(delta);
+  float turb      = (_fbm(v_uv * 5.0 + u_time * 0.22) - 0.5) * 0.08;
+  float maxDist   = length(vec2(aspect, 1.0));
+  float waveFront = u_dissolve * (maxDist + GEO_EDGE_W);
+  float distTurb  = dist - turb;
+  float geoAlpha  = smoothstep(
+    waveFront + GEO_EDGE_W,
+    waveFront - GEO_EDGE_W,
+    distTurb
+  );
+
+  // 4. Composite
+  float blendedInk = mix(geoAlpha, inkAlpha, INK_BLEND_WEIGHT);
+  float alpha      = max(blendedInk, geoAlpha);
+
+  // 5. Edge shimmer at ink-density threshold crossing
+  float inkEdgeProx  = abs(inkDensity - threshold) / max(DENSITY_EDGE, 0.001);
+  float inkEdgeAlpha = (1.0 - clamp(inkEdgeProx, 0.0, 1.0));
+  inkEdgeAlpha       = inkEdgeAlpha * inkEdgeAlpha;
+
+  float sparkle    = 0.5 + 0.5 * sin(inkDensity * 18.0 + u_time * 3.0);
+  float shimmerStr = inkEdgeAlpha * u_dissolve * (1.0 - u_dissolve) * 4.0 * sparkle;
+  shimmerStr       = clamp(shimmerStr, 0.0, 1.0);
+
+  vec3 dyeAccent  = mix(vec3(0.80, 0.92, 1.00), dyeColor, 0.4);
+  vec3 shimmerCol = dyeAccent * shimmerStr;
+
+  // 6. Final output
+  float totalAlpha = clamp(alpha + inkEdgeAlpha * 0.35, 0.0, 1.0);
+  vec3 fillCol     = mix(vec3(0.01, 0.01, 0.02), dyeColor * 0.06, 0.5) * alpha;
+  vec3 colour      = fillCol + shimmerCol;
+
+  gl_FragColor = vec4(colour * totalAlpha, totalAlpha);
+}
+`;
+
+// ─── Fluid-dissolve uniform / handle types ────────────────────────────────────
+
+/**
+ * Uniform locations for the composite fluid-dissolve mask shader.
+ *
+ * Extends `DissolveUniformLocations` with:
+ *   u_dye — the fluid simulation dye/color buffer (RGBA sampler2D).
+ *           Bind to texture unit 0 before drawing.
+ *
+ * All other uniforms match the basic dissolve contract:
+ *   u_dock_origin — UV origin of the dissolve wave (rocket dock position)
+ *   u_dissolve    — normalised progress ∈ [0, 1]
+ *   u_time        — elapsed seconds (shimmer animation)
+ *   u_resolution  — physical canvas dimensions
+ *   u_progress    — standard overlay uniform (optimised out; declared for parity)
+ */
+export interface FluidDissolveUniformLocations extends DissolveUniformLocations {
+  /**
+   * Fluid simulation dye texture sampler.
+   *
+   * Must be set via `gl.uniform1i(h.uniforms.u_dye, 0)` where texture unit 0
+   * is bound to the live dye texture (`gl.activeTexture(gl.TEXTURE0)`).
+   */
+  u_dye: WebGLUniformLocation | null;
+}
+
+/**
+ * Compiled composite fluid-dissolve mask shader program.
+ *
+ * Extends `DissolveProgramHandle` with a `u_dye` sampler uniform location so
+ * the shader can sample the live fluid simulation color buffer.
+ *
+ * ## Per-frame update pattern
+ * ```ts
+ * const h = fluidDissolveHandle;
+ * gl.useProgram(h.program);
+ * if (h.uniforms.u_time)        gl.uniform1f(h.uniforms.u_time, elapsed);
+ * if (h.uniforms.u_resolution)  gl.uniform2f(h.uniforms.u_resolution, w, ht);
+ * if (h.uniforms.u_dissolve)    gl.uniform1f(h.uniforms.u_dissolve, progress);
+ * if (h.uniforms.u_dock_origin) gl.uniform2f(h.uniforms.u_dock_origin, ox, oy);
+ * if (h.uniforms.u_dye !== null) {
+ *   gl.activeTexture(gl.TEXTURE0);
+ *   gl.bindTexture(gl.TEXTURE_2D, dyeTexture);  // fluid sim dye buffer
+ *   gl.uniform1i(h.uniforms.u_dye, 0);
+ * }
+ * // Bind quad VBO, enable a_position, drawArrays(TRIANGLE_STRIP, 0, 4).
+ * ```
+ */
+export interface FluidDissolveProgramHandle extends OverlayProgramHandle {
+  /** Fluid-dissolve-specific uniform locations (superset of base + dissolve). */
+  uniforms: FluidDissolveUniformLocations;
+}
+
+// ─── Fluid-dissolve program builder ──────────────────────────────────────────
+
+/**
+ * Build the composite fluid-dissolve mask shader program.
+ *
+ * Compiles `FLUID_DISSOLVE_FRAG_SRC_300` (WebGL2) or `FLUID_DISSOLVE_FRAG_SRC_100`
+ * (WebGL1) paired with the standard passthrough vertex shader, then resolves all
+ * six uniform locations into a {@link FluidDissolveProgramHandle}.
+ *
+ * ## Lifecycle
+ *   1. Call once when the GL context is ready — not inside the rAF loop.
+ *   2. Each frame: `gl.useProgram(handle.program)`, set uniforms, bind dye texture, draw.
+ *   3. On GL context loss: discard handle; rebuild after context restore.
+ *   4. The caller owns cleanup: `gl.deleteProgram(handle.program)` on teardown.
+ *
+ * ## Dye texture binding
+ *   The dye texture must be the fluid simulation's current read-target (post-advection)
+ *   RGBA texture.  Bind it to texture unit 0 and set `u_dye = 0` before drawing.
+ *   The texture dimensions do not need to match the overlay canvas — the shader
+ *   samples it at `v_uv` which maps the full quad UV regardless of resolution.
+ *
+ * ## Coordinate conventions
+ *   - `u_dock_origin` uses UV [0,1]² with (0,0) at bottom-left (matches vertex shader).
+ *   - The dye sampler uses the same UV convention — no coordinate flip needed.
+ *
+ * @param gl       - Active WebGL rendering context (WebGL2 or WebGL1).
+ * @param isWebGL2 - True for WebGL2 (GLSL 300 es); false for WebGL1 fallback.
+ * @returns FluidDissolveProgramHandle on success, null on compile/link failure.
+ *
+ * @example
+ * ```ts
+ * const handle = buildFluidDissolveProgram(gl, isWebGL2);
+ * if (!handle) throw new Error('Fluid dissolve shader compile failed');
+ *
+ * // In rAF draw loop:
+ * gl.useProgram(handle.program);
+ * if (handle.uniforms.u_time)        gl.uniform1f(handle.uniforms.u_time, t);
+ * if (handle.uniforms.u_resolution)  gl.uniform2f(handle.uniforms.u_resolution, w, h);
+ * if (handle.uniforms.u_dissolve)    gl.uniform1f(handle.uniforms.u_dissolve, progress);
+ * if (handle.uniforms.u_dock_origin) gl.uniform2f(handle.uniforms.u_dock_origin, ox, oy);
+ * if (handle.uniforms.u_dye !== null) {
+ *   gl.activeTexture(gl.TEXTURE0);
+ *   gl.bindTexture(gl.TEXTURE_2D, dyeTexture);
+ *   gl.uniform1i(handle.uniforms.u_dye, 0);
+ * }
+ * gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+ * ```
+ */
+export function buildFluidDissolveProgram(
+  gl: WebGL2RenderingContext | WebGLRenderingContext,
+  isWebGL2: boolean
+): FluidDissolveProgramHandle | null {
+  // ── Select GLSL sources ────────────────────────────────────────────────────
+  const vertSrc = isWebGL2 ? OVERLAY_VERT_SRC_300 : OVERLAY_VERT_SRC_100;
+  const fragSrc = isWebGL2 ? FLUID_DISSOLVE_FRAG_SRC_300 : FLUID_DISSOLVE_FRAG_SRC_100;
+
+  // ── Compile vertex shader ──────────────────────────────────────────────────
+  const vert = compileShader(
+    gl,
+    gl.VERTEX_SHADER,
+    vertSrc,
+    `fluid-dissolve-vert (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!vert) return null;
+
+  // ── Compile fragment shader ────────────────────────────────────────────────
+  const frag = compileShader(
+    gl,
+    gl.FRAGMENT_SHADER,
+    fragSrc,
+    `fluid-dissolve-frag (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!frag) {
+    gl.deleteShader(vert);
+    return null;
+  }
+
+  // ── Link program ───────────────────────────────────────────────────────────
+  const program = linkProgram(gl, vert, frag);
+
+  // Release shader objects after link — no longer needed.
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+
+  if (!program) return null;
+
+  // ── Resolve attribute locations ────────────────────────────────────────────
+  const attribs: OverlayAttribLocations = {
+    a_position: gl.getAttribLocation(program, "a_position"),
+  };
+
+  if (attribs.a_position === -1) {
+    console.warn(
+      "[overlayShaders] fluid-dissolve program: a_position not found. " +
+      "Vertex shader must declare `in vec2 a_position` (300 es) or " +
+      "`attribute vec2 a_position` (100)."
+    );
+  }
+
+  // ── Resolve standard overlay uniforms ────────────────────────────────────
+  const baseUniforms: OverlayUniformLocations = {
+    u_time:       gl.getUniformLocation(program, "u_time"),
+    u_resolution: gl.getUniformLocation(program, "u_resolution"),
+    u_progress:   gl.getUniformLocation(program, "u_progress"),
+  };
+
+  // ── Resolve dissolve-specific uniforms ────────────────────────────────────
+  const dissolveUniforms: Pick<DissolveUniformLocations, "u_dock_origin" | "u_dissolve"> = {
+    u_dock_origin: gl.getUniformLocation(program, "u_dock_origin"),
+    u_dissolve:    gl.getUniformLocation(program, "u_dissolve"),
+  };
+
+  // ── Resolve fluid-dissolve-specific uniform ───────────────────────────────
+  const fluidUniforms: Pick<FluidDissolveUniformLocations, "u_dye"> = {
+    u_dye: gl.getUniformLocation(program, "u_dye"),
+  };
+
+  const uniforms: FluidDissolveUniformLocations = {
+    ...baseUniforms,
+    ...dissolveUniforms,
+    ...fluidUniforms,
+  };
+
+  // ── Dev-mode diagnostics ──────────────────────────────────────────────────
+  if (process.env.NODE_ENV === "development") {
+    const missing = (Object.keys(uniforms) as (keyof FluidDissolveUniformLocations)[])
+      .filter((k) => uniforms[k] === null)
+      .join(", ");
+    if (missing) {
+      // u_progress is expected to be optimised out (declared but not used).
+      // u_dye missing is always a critical error.
+      const critical = (["u_dye", "u_dock_origin", "u_dissolve"] as const)
+        .filter((k) => uniforms[k] === null)
+        .join(", ");
+      if (critical) {
+        console.warn(
+          `[overlayShaders] fluid-dissolve program: critical uniforms not active ` +
+          `(check shader compile): ${critical}`
+        );
+      } else {
+        console.debug(
+          `[overlayShaders] fluid-dissolve program: non-critical uniforms ` +
+          `optimised out: ${missing}`
+        );
+      }
+    } else {
+      console.debug(
+        "[overlayShaders] fluid-dissolve program compiled — all uniforms active."
+      );
+    }
+  }
+
+  return { program, attribs, uniforms, isWebGL2 };
+}
