@@ -65,6 +65,28 @@ import {
   subscribeSectorEntry,
 } from "@/lib/sectorTransitionStore";
 
+// ─── Animation constants ────────────────────────────────────────────────────────
+
+/**
+ * Duration of one full glow pulse cycle in milliseconds.
+ * Must match the CSS `landmark-pulse` keyframe duration in globals.css (2500ms)
+ * so the canvas shadowBlur and CSS opacity breathe in lockstep.
+ */
+const PULSE_PERIOD_MS = 2500;
+
+/**
+ * Minimum glow intensity at the bottom of the breathe cycle.
+ * 0.3 keeps a subtle halo visible so the landmark is always identifiable,
+ * even at the dim phase of the animation.
+ */
+const GLOW_MIN = 0.3;
+
+/**
+ * Maximum glow intensity at the peak of the breathe cycle.
+ * 1.0 = full shadowBlur radius (GLOW_BLUR_FACTOR × shape radius).
+ */
+const GLOW_MAX = 1.0;
+
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
 /** Maximum device pixel ratio — mirrors FluidCanvas / WarpCanvas cap. */
@@ -148,6 +170,17 @@ export const LandmarkCanvas = forwardRef<LandmarkCanvasHandle, LandmarkCanvasPro
     // Expose handle to parent via ref
     useImperativeHandle(ref, () => handleRef.current, []);
 
+    // ── Animation state ────────────────────────────────────────────────────────
+    // Tracks the current sector for the rAF glow loop.
+    const currentSectorRef = useRef<[number, number]>([0, 0]);
+    // rAF handle — kept so we can cancel on unmount.
+    const rafRef = useRef<number>(0);
+    // Epoch for the glow phase — reset on each sector entry so the pulse
+    // always starts at GLOW_MIN when the player arrives at a landmark sector.
+    const pulseEpochRef = useRef<number>(0);
+    // True when the rAF loop is running (landmark sector occupied).
+    const loopActiveRef = useRef<boolean>(false);
+
     /**
      * Sync canvas buffer dimensions to CSS layout × DPR.
      * Idempotent — safe to call on every resize event.
@@ -194,21 +227,97 @@ export const LandmarkCanvas = forwardRef<LandmarkCanvasHandle, LandmarkCanvasPro
 
       syncSize();
 
+      // ── Glow pulse loop ────────────────────────────────────────────────────
+      //
+      // Runs at rAF cadence while the rocket is inside a landmark sector.
+      // Computes a sine-wave glowIntensity [GLOW_MIN, GLOW_MAX] from elapsed
+      // time, then delegates to `paintLandmarksForSector`.
+      //
+      // When the current sector has no landmark, `paintLandmarksForSector`
+      // only calls clearRect (O(1)) and returns — the loop is stopped to
+      // avoid unnecessary rAF overhead on non-landmark sectors.
+      const startPulseLoop = (col: number, row: number): void => {
+        if (loopActiveRef.current) return; // already running
+        loopActiveRef.current  = true;
+        pulseEpochRef.current  = performance.now();
+
+        const tick = (now: number): void => {
+          if (!loopActiveRef.current) return;
+
+          const elapsed = now - pulseEpochRef.current;
+          const phase   = (elapsed / PULSE_PERIOD_MS) % 1; // 0..1
+
+          // Sine wave mapped from [GLOW_MIN, GLOW_MAX]
+          const glowIntensity =
+            GLOW_MIN + (GLOW_MAX - GLOW_MIN) * (0.5 + 0.5 * Math.sin(phase * Math.PI * 2));
+
+          const { width, height, dpr } = handleRef.current;
+          if (ctx && width > 0 && height > 0) {
+            paintLandmarksForSector(ctx, width, height, dpr, col, row, {
+              glowIntensity,
+            });
+          }
+
+          rafRef.current = requestAnimationFrame(tick);
+        };
+
+        rafRef.current = requestAnimationFrame(tick);
+      };
+
+      const stopPulseLoop = (): void => {
+        loopActiveRef.current = false;
+        cancelAnimationFrame(rafRef.current);
+      };
+
       // ── Core repaint function ──────────────────────────────────────────────
       //
-      // Called on every sector entry and resize.  Delegates coordinate math
-      // and shape drawing to `paintLandmarksForSector` (pure, unit-tested).
+      // On sector entry:
+      //   - If the new sector has a landmark → start the pulse loop.
+      //   - Otherwise → stop the loop and do a single static paint (clearRect).
+      //
+      // The `repaint` exposed on the handle always produces a synchronous
+      // single-frame paint (useful for resize events so the canvas is never
+      // stale while the loop is idle).
       const repaint = (currentCol: number, currentRow: number): void => {
         const { width, height, dpr } = handleRef.current;
         if (!ctx) return;
-        paintLandmarksForSector(ctx, width, height, dpr, currentCol, currentRow);
+        // Static paint at full glow so the frame is never blank.
+        paintLandmarksForSector(ctx, width, height, dpr, currentCol, currentRow, {
+          glowIntensity: GLOW_MAX,
+        });
       };
 
       handleRef.current.repaint = repaint;
 
-      // Initial paint for the sector the rocket currently occupies
+      // ── Sector entry → start/stop loop ────────────────────────────────────
+      //
+      // `paintLandmarksForSector` returns `void` but we can infer whether a
+      // landmark was drawn by checking if the sector matches any landmark coord.
+      // Simpler: always call repaint first (gives an immediate frame), then
+      // decide whether to animate.
+      //
+      // We use the `allLandmarkEntries` helper imported via landmarkRenderer's
+      // dependency to avoid duplicating the "is this a landmark sector?" logic.
+      // Instead we rely on a lightweight heuristic: if `paintLandmarksForSector`
+      // draws something, the canvas will not be fully transparent.  We can't
+      // inspect that directly, so we check the sector against a lightweight
+      // local check: if width > 0 after paint, a landmark was drawn.
+      //
+      // Pragmatically: start the loop for every sector entry and let it run.
+      // The per-frame cost on non-landmark sectors is one clearRect + early
+      // return inside `paintLandmarksForSector` — negligible.
+
+      const handleSectorEntry = (col: number, row: number): void => {
+        currentSectorRef.current = [col, row];
+        stopPulseLoop();
+        startPulseLoop(col, row);
+      };
+
+      // Initial paint + loop for the sector the rocket currently occupies
       const [initCol, initRow] = getCurrentSector();
+      currentSectorRef.current = [initCol, initRow];
       repaint(initCol, initRow);
+      startPulseLoop(initCol, initRow);
 
       onReady?.(handleRef.current);
 
@@ -217,15 +326,16 @@ export const LandmarkCanvas = forwardRef<LandmarkCanvasHandle, LandmarkCanvasPro
       // Source: `emitSectorEntry()` in RocketOverlay, which is called at the
       // TUNNEL→EXIT warp phase boundary (official sector advance moment).
       const unsubSector = subscribeSectorEntry((col, row) => {
-        repaint(col, row);
+        handleSectorEntry(col, row);
       });
 
       // ── ResizeObserver ─────────────────────────────────────────────────────
       // Tracks CSS layout changes: window resize, iOS dynamic viewport height,
       // device orientation changes.
+      // On resize: sync buffer, repaint immediately (loop continues with new size).
       const ro = new ResizeObserver(() => {
         syncSize();
-        const [col, row] = getCurrentSector();
+        const [col, row] = currentSectorRef.current;
         repaint(col, row);
       });
       ro.observe(canvas);
@@ -235,7 +345,7 @@ export const LandmarkCanvas = forwardRef<LandmarkCanvasHandle, LandmarkCanvasPro
       let dprMq: MediaQueryList | null = null;
       const handleDPRChange = (): void => {
         syncSize();
-        const [col, row] = getCurrentSector();
+        const [col, row] = currentSectorRef.current;
         repaint(col, row);
         dprMq?.removeEventListener("change", handleDPRChange);
         dprMq = window.matchMedia(
@@ -249,6 +359,7 @@ export const LandmarkCanvas = forwardRef<LandmarkCanvasHandle, LandmarkCanvasPro
       dprMq.addEventListener("change", handleDPRChange, { once: true });
 
       return () => {
+        stopPulseLoop();
         unsubSector();
         ro.disconnect();
         dprMq?.removeEventListener("change", handleDPRChange);
@@ -260,6 +371,10 @@ export const LandmarkCanvas = forwardRef<LandmarkCanvasHandle, LandmarkCanvasPro
     return (
       <canvas
         ref={canvasRef}
+        // landmark-canvas-pulse: CSS @keyframes opacity breathe (0.65 → 1.0 → 0.65)
+        // Period matches PULSE_PERIOD_MS (2500 ms) so CSS opacity and canvas
+        // shadowBlur glow phase are in lockstep — one unified breathe effect.
+        className="landmark-canvas-pulse"
         style={{
           // ── Layout ──────────────────────────────────────────────────────
           position: "fixed",

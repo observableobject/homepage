@@ -69,13 +69,46 @@ export interface LandmarkDrawOptions {
    * Default: `1.5`
    */
   lineWidth?: number;
+
+  /**
+   * Enable radial glow halo behind the shape via `ctx.shadowBlur`.
+   *
+   * The glow is rendered by setting `ctx.shadowColor` and `ctx.shadowBlur`
+   * inside the `save/restore` block so the state is automatically cleaned up.
+   * Does not add any extra `fill()` or `stroke()` calls.
+   *
+   * Default: `true`
+   */
+  glowEnabled?: boolean;
+
+  /**
+   * Glow intensity multiplier ∈ [0, 1].
+   *
+   * Scales the `shadowBlur` radius proportionally to the shape's pixel budget.
+   * 1.0 = full glow (shadowBlur = radius × GLOW_BLUR_FACTOR).
+   * 0.0 = no glow (equivalent to `glowEnabled: false`).
+   *
+   * Use this to drive animated pulse: vary between ~0.3 and ~1.0 over time.
+   *
+   * Default: `1.0`
+   */
+  glowIntensity?: number;
 }
 
 // ─── Defaults ──────────────────────────────────────────────────────────────────
 
-const DEFAULT_COLOR     = '#ffffff';
-const DEFAULT_ALPHA     = 1;
+const DEFAULT_COLOR      = '#ffffff';
+const DEFAULT_ALPHA      = 1;
 const DEFAULT_LINE_WIDTH = 1.5;
+
+/**
+ * shadowBlur radius as a fraction of the shape's pixel budget (`radius`).
+ *
+ * 0.7 produces a soft halo that extends ~70% of the landmark's radius beyond
+ * its drawn edge — prominent but not overshadowing the fluid sim behind it.
+ * Multiplied by `opts.glowIntensity` for animated breathe effect.
+ */
+const GLOW_BLUR_FACTOR = 0.7;
 
 // ─── About — Person icon ("ring") ─────────────────────────────────────────────
 
@@ -99,9 +132,11 @@ export function drawRingLandmark(
   radius: number,
   opts: LandmarkDrawOptions = {},
 ): void {
-  const color     = opts.color     ?? DEFAULT_COLOR;
-  const alpha     = opts.alpha     ?? DEFAULT_ALPHA;
-  const lineWidth = opts.lineWidth ?? DEFAULT_LINE_WIDTH;
+  const color        = opts.color        ?? DEFAULT_COLOR;
+  const alpha        = opts.alpha        ?? DEFAULT_ALPHA;
+  const lineWidth    = opts.lineWidth    ?? DEFAULT_LINE_WIDTH;
+  const glowEnabled  = opts.glowEnabled  ?? true;
+  const glowIntensity = opts.glowIntensity ?? 1.0;
 
   const prevAlpha = ctx.globalAlpha;
   ctx.globalAlpha = prevAlpha * alpha;
@@ -110,6 +145,14 @@ export function drawRingLandmark(
   ctx.strokeStyle = color;
   ctx.fillStyle   = color;
   ctx.lineWidth   = lineWidth;
+
+  // ── Radial glow pass ──────────────────────────────────────────────────────
+  // Uses ctx.shadowBlur so no extra fill/stroke calls are emitted.
+  // Automatically cleaned up when ctx.restore() is called.
+  if (glowEnabled && glowIntensity > 0) {
+    ctx.shadowColor = color;
+    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * glowIntensity;
+  }
 
   // Head: small filled circle, centred above the middle
   const headRadius = radius * 0.28;
@@ -156,14 +199,24 @@ export function drawGateLandmark(
   radius: number,
   opts: LandmarkDrawOptions = {},
 ): void {
-  const color     = opts.color     ?? DEFAULT_COLOR;
-  const alpha     = opts.alpha     ?? DEFAULT_ALPHA;
+  const color        = opts.color        ?? DEFAULT_COLOR;
+  const alpha        = opts.alpha        ?? DEFAULT_ALPHA;
+  const glowEnabled  = opts.glowEnabled  ?? true;
+  const glowIntensity = opts.glowIntensity ?? 1.0;
 
   const prevAlpha = ctx.globalAlpha;
   ctx.globalAlpha = prevAlpha * alpha;
 
   ctx.save();
   ctx.fillStyle = color;
+
+  // ── Radial glow pass ──────────────────────────────────────────────────────
+  // Uses ctx.shadowBlur — no extra fill() calls, so the 9-cell count stays exact.
+  // Automatically cleaned up when ctx.restore() is called.
+  if (glowEnabled && glowIntensity > 0) {
+    ctx.shadowColor = color;
+    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * glowIntensity;
+  }
 
   // Grid geometry
   const gridSize   = radius * 1.6;       // total bounding box side length
@@ -212,9 +265,11 @@ export function drawBeaconLandmark(
   radius: number,
   opts: LandmarkDrawOptions = {},
 ): void {
-  const color     = opts.color     ?? DEFAULT_COLOR;
-  const alpha     = opts.alpha     ?? DEFAULT_ALPHA;
-  const lineWidth = opts.lineWidth ?? DEFAULT_LINE_WIDTH;
+  const color        = opts.color        ?? DEFAULT_COLOR;
+  const alpha        = opts.alpha        ?? DEFAULT_ALPHA;
+  const lineWidth    = opts.lineWidth    ?? DEFAULT_LINE_WIDTH;
+  const glowEnabled  = opts.glowEnabled  ?? true;
+  const glowIntensity = opts.glowIntensity ?? 1.0;
 
   const prevAlpha = ctx.globalAlpha;
   ctx.globalAlpha = prevAlpha * alpha;
@@ -223,6 +278,14 @@ export function drawBeaconLandmark(
   ctx.strokeStyle = color;
   ctx.fillStyle   = 'transparent';
   ctx.lineWidth   = lineWidth;
+
+  // ── Radial glow pass ──────────────────────────────────────────────────────
+  // Uses ctx.shadowBlur — no extra stroke() calls emitted.
+  // Automatically cleaned up when ctx.restore() is called.
+  if (glowEnabled && glowIntensity > 0) {
+    ctx.shadowColor = color;
+    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * glowIntensity;
+  }
 
   // Envelope body
   const w = radius * 1.8;

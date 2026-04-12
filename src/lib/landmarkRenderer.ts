@@ -146,6 +146,19 @@ export interface PaintLandmarksOptions {
    */
   pixelBudgetFraction?: number;
 
+  /**
+   * Glow intensity multiplier ∈ [0, 1] forwarded to each shape's glow pass.
+   *
+   * Drive this from an animation clock to produce the breathe/pulse effect:
+   *   glowIntensity = GLOW_MIN + (GLOW_MAX - GLOW_MIN) * sin(phase * 2π)
+   *
+   * At `1.0` (default) the glow is at maximum brightness.
+   * At `0.0` the glow is suppressed (shape icon still drawn).
+   *
+   * Default: `1.0`
+   */
+  glowIntensity?: number;
+
   /** Style overrides forwarded to each `drawLandmarkShape` call. */
   drawOptions?: LandmarkDrawOptions;
 }
@@ -196,11 +209,15 @@ export function paintLandmarksForSector(
   const minDim   = Math.min(canvasW, canvasH);
   const maxBudget = minDim * fraction;
 
-  // Merge caller overrides on top of sensible defaults
+  // Merge caller overrides on top of sensible defaults.
+  // glowIntensity from PaintLandmarksOptions is forwarded so the animation
+  // clock in LandmarkCanvas can drive the pulse without exposing LandmarkDrawOptions.
   const drawOpts: LandmarkDrawOptions = {
-    color:     '#ffffff',
-    alpha:     0.75,
-    lineWidth: Math.max(1.5, 1.5 * dpr),
+    color:        '#ffffff',
+    alpha:        0.75,
+    lineWidth:    Math.max(1.5, 1.5 * dpr),
+    glowEnabled:  true,
+    glowIntensity: opts.glowIntensity ?? 1.0,
     ...opts.drawOptions,
   };
 
