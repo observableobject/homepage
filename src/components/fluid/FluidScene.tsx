@@ -1,10 +1,11 @@
 "use client";
 
-import { useRef, useState, useCallback, useEffect } from "react";
+import { useRef, useState, useCallback, useEffect, forwardRef, useImperativeHandle } from "react";
 import { FluidCanvas, FluidCanvasHandle } from "./FluidCanvas";
 import { MicIndicator } from "@/components/ui/MicIndicator";
 import { MobileHUD } from "./MobileHUD";
 import { RocketOverlay } from "./RocketOverlay";
+import { WarpCanvas, WarpCanvasHandle } from "./WarpCanvas";
 import { VirtualJoystick } from "./VirtualJoystick";
 import {
   setJoystickInput,
@@ -63,6 +64,17 @@ import {
   getSimResolution,
   type FluidState as FluidGPUState,
 } from "./fluidPingPong";
+import { sectorPaletteFromCoords } from "@/lib/sectorPalette";
+import { HOME_SECTOR, sectorSeed, contentSectorKey } from "@/lib/sectorSeed";
+import type { ContentSectorKey } from "@/lib/sectorSeed";
+import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
+import { subscribeSectorEntry } from "@/lib/sectorTransitionStore";
+import { getSectorInfo } from "@/lib/sectorData";
+import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
+import { easeInOut } from "@/lib/easing";
+import { SectorLabel } from "./SectorLabel";
+import { DockOverlay } from "./DockOverlay";
+import type { DockPhase } from "./DockOverlay";
 
 // ─── WebGL utilities ──────────────────────────────────────────────────────────
 
@@ -322,7 +334,8 @@ const M2_DT_MAX = Math.min(M2_DT_MAX_BUOYANCY, M2_DT_MAX_CONFINEMENT); // ≈ 0.
  * Changing this constant switches the timestep clamp applied in renderFrame.
  * When mode 2 shader parameters (buoyancy, reduced ε) are activated, set to 2.
  */
-const AESTHETIC_MODE: 1 | 2 = 1;
+// eslint-disable-next-line @typescript-eslint/no-inferrable-types
+const AESTHETIC_MODE: number = 1; // 1 = default; 2 = lava-lamp/buoyancy mode
 
 /**
  * Velocity dissipation — Jupiter-band momentum retention.
@@ -382,6 +395,53 @@ const BODY_FORCE_SCALE = 0.0011;
 
 /** Spatial frequency of stream-function body force. 2π = one full wave per UV unit. */
 const BODY_FORCE_FREQ = 6.2832;
+
+/**
+ * Velocity magnitude clamp passed to the advection and vorticity-confinement
+ * shaders as the `u_velMax` uniform.
+ *
+ * Replaces the former compile-time constant `VEL_MAX = 50.0` baked into the
+ * GLSL source.  Keeping it as a CPU-side constant allows per-sector turbulence
+ * params to adjust the ceiling without recompiling shader programs.
+ *
+ * 50.0 grid-cells/step is far above the realistic equilibrium speed (~1.76 at
+ * 4× drift multiplier) but provides a reliable NaN propagation firewall at
+ * extreme dt × ε × |ω| combinations.
+ */
+const VEL_MAX_GPU = 50.0;
+
+/**
+ * Noise curl spatial scale for the body-force turbulence shader.
+ *
+ * Passed as `u_noiseSpatialScale` to BODY_FORCE_FRAG each frame.
+ * Replaces the former compile-time constant NOISE_SPATIAL_SCALE = 4.5.
+ * One noise cell ≈ 1/4.5 ≈ 0.22 UV wide — secondary cloud-band eddies.
+ */
+const NOISE_SPATIAL_SCALE = 4.5;
+
+/**
+ * Noise temporal drift rate for the body-force turbulence shader.
+ *
+ * Passed as `u_noiseTimeScale` to BODY_FORCE_FRAG each frame.
+ * Replaces the former compile-time constant NOISE_TIME_SCALE = 0.07.
+ * The noise field drifts ~1 full feature width in ~14 s at this rate.
+ */
+const NOISE_TIME_SCALE = 0.07;
+
+/**
+ * Sub-AC 7c-iii-c: Duration (ms) for smooth fluid-parameter tweens.
+ *
+ * When a sector-entry event delivers new viscosity / turbulence targets,
+ * the live values interpolate from their current position to the target
+ * over this fixed wall-clock window.  Mid-transition re-triggers cancel
+ * and restart from the current interpolated value, so rapid sector hops
+ * never produce discontinuities or value overshoots.
+ *
+ * 600 ms is long enough to feel like a deliberate transition rather than
+ * a snap, yet short enough that parameter drift does not outlast the
+ * hyperspace warp visual (~400–800 ms).
+ */
+const FLUID_PARAM_TWEEN_MS = 600;
 
 // ─── Sub-AC 2a: Macro Drift Parameters ───────────────────────────────────────
 //
@@ -835,11 +895,104 @@ const LONG_PRESS_DURATION_MS = 600;
  */
 const LONG_PRESS_MOVE_THRESHOLD = 0.035;
 
+// ─── Sub-AC 7b-ii-A: Active sector palette (module-level singleton) ──────────
+//
+// Tracks the sector currently rendered by the fluid simulation.
+// Updated by the sector transition system (Sub-AC 7c+) when the rocket crosses
+// a grid boundary — the render loop picks up the new coords on the next frame.
+//
+// Module-level (not React state) so the rAF loop reads the current value on
+// every call without closure capture issues or React re-render overhead.
+
+/** Active sector column.  Initialised to HOME_SECTOR[0]. */
+let _fluidActiveSectorCol: number = HOME_SECTOR[0];
+
+/** Active sector row.  Initialised to HOME_SECTOR[1]. */
+let _fluidActiveSectorRow: number = HOME_SECTOR[1];
+
+/**
+ * Update the fluid simulation's active sector for palette rendering.
+ *
+ * Call this when the rocket crosses a grid boundary.  The display shader
+ * will switch to the new sector's procedural palette on the next frame.
+ *
+ * Coordinates are wrapped modulo the grid size by sectorSeed() internally,
+ * so raw (possibly negative / out-of-range) warp coordinates are safe.
+ *
+ * @param col  Target sector column (will be wrapped to [0, GRID_COLS)).
+ * @param row  Target sector row   (will be wrapped to [0, GRID_ROWS)).
+ */
+export function setFluidActiveSector(col: number, row: number): void {
+  _fluidActiveSectorCol = col;
+  _fluidActiveSectorRow = row;
+}
+
+/**
+ * Get the current active sector coordinates.
+ * @returns `[col, row]` — the sector currently driving palette rendering.
+ */
+export function getFluidActiveSector(): readonly [number, number] {
+  return [_fluidActiveSectorCol, _fluidActiveSectorRow] as const;
+}
+
+// ─── Runtime simulation controller handle ────────────────────────────────────
+
+/**
+ * FluidSceneHandle — imperative API exposed to parent components via ref.
+ *
+ * All setters update internal mutable refs that the render loop reads on the
+ * next rAF tick.  No GPU state (textures, framebuffers, programs) is
+ * reallocated or reinitialized — changes take effect seamlessly mid-simulation
+ * with no discontinuities, restarts, or frame-visible artifacts.
+ *
+ * Sub-AC 7c-ii-B:
+ *   setViscosity  — updates the kinematic viscosity ν used to compute the
+ *                   Jacobi diffusion coefficients α = 1/(ν·dt) and
+ *                   rBeta = 1/(4+α) passed to DIFFUSE_VELOCITY_FRAG.
+ *   setTurbulence — updates the baseline noiseMix ∈ [0,1] passed as
+ *                   u_noiseMix to BODY_FORCE_FRAG (0 = pure sinusoidal
+ *                   Jupiter bands, 1 = full noise-curl chaos).
+ */
+export interface FluidSceneHandle {
+  /**
+   * Set kinematic viscosity ν for the velocity diffusion stage.
+   * @param value  ν ≥ 0.  0 = inviscid (diffusion stage skipped entirely).
+   *               Typical range: 0 (inviscid) – 1e-2 (glycerin-like).
+   *               Default: 8e-5 (gas-giant / Jupiter regime).
+   */
+  setViscosity: (value: number) => void;
+  /**
+   * Set turbulence baseline — the floor noiseMix value passed to the body-force shader.
+   * @param value  ∈ [0, 1].  0 = smooth sinusoidal band forcing only.
+   *               1 = full noise-curl turbulence dominates.
+   *               Default: 0.12 (clean Jupiter bands with organic micro-texture).
+   *               Mic input adds on top of this baseline when microphone is active.
+   */
+  setTurbulence: (value: number) => void;
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
-export function FluidScene() {
+export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
+  function FluidScene(_props, ref) {
   const canvasHandleRef = useRef<FluidCanvasHandle>(null);
+  /** Warp canvas handle — imperative access for hyperspace transition drawing. */
+  const warpCanvasRef   = useRef<WarpCanvasHandle>(null);
   const [unsupported, setUnsupported] = useState(false);
+
+  // ── AC 10: Content sector state ───────────────────────────────────────────
+  // Tracks which content sector the rocket is currently in (null = home/empty).
+  // Updated synchronously in the subscribeSectorEntry callback below.
+  const [currentContentKey, setCurrentContentKey] = useState<ContentSectorKey | null>(
+    () => contentSectorKey(HOME_SECTOR[0], HOME_SECTOR[1])
+  );
+
+  // Dock/undock phase for the content overlay.
+  // 'idle'     → no overlay (fluid sim visible, rocket flying)
+  // 'docking'  → overlay fading in
+  // 'docked'   → full-screen content view active
+  // 'undocking'→ overlay fading out, rocket re-enters scene
+  const [dockPhase, setDockPhase] = useState<DockPhase>("idle");
 
   const stateRef = useRef<SimState | null>(null);
   const rafRef = useRef<number>(0);
@@ -847,6 +1000,37 @@ export function FluidScene() {
   const paletteRef = useRef<PaletteIndex>(getPaletteIndex());
   const fromPaletteRef = useRef<PaletteIndex>(getPaletteIndex());
   const paletteBlendRef = useRef<number>(1);
+
+  // ── Sub-AC 7b-ii-A: Sector palette GPU data ───────────────────────────────
+  // Pre-flattened stop data for gl.uniform3fv — avoids per-frame allocation.
+  // Layout: [r0, g0, b0,  r1, g1, b1, ... r4, g4, b4] — 5 stops × 3 channels.
+  // Unused stop slots remain zeroed (GPU reads them but palette_sector() never
+  // indexes beyond u_sectorPaletteStopCount-1).
+  /** Flat RGB stop data for the active sector, uploaded each display frame. */
+  const sectorPaletteStopsRef = useRef<Float32Array>(new Float32Array(15));
+  /** Number of valid stops in sectorPaletteStopsRef (3, 4, or 5). */
+  const sectorPaletteStopCountRef = useRef<number>(0);
+  /**
+   * Sector seed last written to sectorPaletteStopsRef.
+   * -1 on first frame → forces initial computation for HOME_SECTOR.
+   * Avoids recomputing sectorPaletteFromCoords() on every rAF tick.
+   */
+  const sectorPaletteUploadedSeedRef = useRef<number>(-1);
+
+  // ── Sub-AC 7b-ii-B: Sector palette dye tint ───────────────────────────────
+  // Normalised [0,1] RGB accent used for exhaust contrail + pointer/tap dye.
+  // Updated whenever the active sector changes (same lazy cache as stop data).
+  /** Accent (mid-bright) color of the active sector palette, [r, g, b] ∈ [0,1]. */
+  const sectorDyeAccentRef = useRef<[number, number, number]>([0.90, 0.55, 0.14]);
+  /**
+   * 6 × 3 flat RGB array for the auto-band anchor dye injection sites.
+   * Pattern (dark/light/dark/accent/dark/light) mirrors the existing Jovian
+   * band structure but uses sector palette stops so every sector looks distinct.
+   * Updated alongside sectorDyeAccentRef on sector change.
+   */
+  const sectorAnchorDyeColorsRef = useRef<Float32Array>(
+    new Float32Array(ANCHOR_DYE_COLORS),
+  );
 
   /**
    * Macro drift speed index (AC-3).
@@ -911,6 +1095,195 @@ export function FluidScene() {
    * Memory: 13 × 4 × 4 bytes = 208 bytes — negligible.
    */
   const pressurePixBufRef = useRef<Float32Array | null>(null);
+
+  // ── Sub-AC 7c-ii-B: Runtime uniform setters — mutable refs ──────────────────
+  //
+  // These refs are written by setViscosity / setTurbulence (the imperative handle
+  // methods below) and READ by the render loop on every rAF tick.  No GPU state
+  // is touched on write — the new value propagates to the shader uniforms on the
+  // very next frame, producing seamless mid-simulation parameter changes with
+  // zero restart artifacts.
+
+  /**
+   * Runtime kinematic viscosity ν — the live value the render loop reads.
+   * Initialised to the module-level VISCOSITY constant.
+   * Normally advanced frame-by-frame by the tween layer (Sub-AC 7c-iii-c).
+   * Render loop reads this ref each frame.
+   */
+  const viscosityRef = useRef<number>(VISCOSITY);
+
+  /**
+   * Runtime turbulence baseline — the floor noiseMix value.
+   * Initialised to 0.12 (clean Jupiter bands with organic micro-texture).
+   * Render loop adds micRms * 0.73 on top of this each frame.
+   * Normally advanced frame-by-frame by the tween layer (Sub-AC 7c-iii-c).
+   */
+  const turbulenceBaseRef = useRef<number>(0.12);
+
+  // ── Sub-AC 7c-iii-c: Smooth parameter tween state ───────────────────────────
+  //
+  // Each tween tracks:  { from, to, startMs, durationMs }
+  //
+  // The render loop calls stepParamTweens() at the top of every frame to
+  // advance viscosityRef / turbulenceBaseRef toward their targets.  Using
+  // wall-clock ms (performance.now()) rather than the rAF simulation
+  // timestamp ensures the 600 ms window is a real-world duration that does
+  // not stretch if the tab is backgrounded and the sim freezes.
+  //
+  // Mid-transition re-trigger: startParamTween() always captures the CURRENT
+  // live value as `from`, so an in-progress tween is seamlessly restarted
+  // from wherever it was when the new sector event fired — no snap, no skip.
+
+  interface ParamTween {
+    from: number;
+    to: number;
+    startMs: number;
+    durationMs: number;
+  }
+
+  /** Active tween for kinematic viscosity ν, or null when at rest. */
+  const viscosityTweenRef = useRef<ParamTween | null>(null);
+  /** Active tween for turbulence baseline (noiseMix floor), or null when at rest. */
+  const turbulenceTweenRef = useRef<ParamTween | null>(null);
+
+  // ── Sub-AC 7c-iii-c: Tween helpers ──────────────────────────────────────────
+
+  /**
+   * Start (or restart) a smooth parameter tween toward `target`.
+   *
+   * Always captures the current live value as `from` so an in-progress tween
+   * is cancelled and restarted from its current interpolated position —
+   * preventing value discontinuities on rapid sector transitions.
+   *
+   * @param liveRef   Ref holding the live value the render loop reads.
+   * @param tweenRef  Ref holding the active tween state (mutated here).
+   * @param target    Desired end value.
+   */
+  function startParamTween(
+    liveRef: React.MutableRefObject<number>,
+    tweenRef: React.MutableRefObject<ParamTween | null>,
+    target: number,
+  ): void {
+    tweenRef.current = {
+      from:       liveRef.current,   // current interpolated position → new start
+      to:         target,
+      startMs:    performance.now(),
+      durationMs: FLUID_PARAM_TWEEN_MS,
+    };
+  }
+
+  /**
+   * Advance all active parameter tweens by one frame.
+   *
+   * Called at the very top of every rAF tick (before any GPU work reads the
+   * live refs).  Uses wall-clock ms so the 600 ms window tracks real time
+   * rather than simulation time.
+   *
+   * When a tween completes (t ≥ 1), the live ref is snapped to `to` and the
+   * tween is cleared to avoid accumulating tiny floating-point errors.
+   */
+  function stepParamTweens(): void {
+    const nowMs = performance.now();
+
+    if (viscosityTweenRef.current) {
+      const tw = viscosityTweenRef.current;
+      const rawT = (nowMs - tw.startMs) / tw.durationMs;
+      if (rawT >= 1) {
+        viscosityRef.current = tw.to;
+        viscosityTweenRef.current = null;
+      } else {
+        viscosityRef.current = tw.from + (tw.to - tw.from) * easeInOut(rawT);
+      }
+    }
+
+    if (turbulenceTweenRef.current) {
+      const tw = turbulenceTweenRef.current;
+      const rawT = (nowMs - tw.startMs) / tw.durationMs;
+      if (rawT >= 1) {
+        turbulenceBaseRef.current = tw.to;
+        turbulenceTweenRef.current = null;
+      } else {
+        turbulenceBaseRef.current = tw.from + (tw.to - tw.from) * easeInOut(rawT);
+      }
+    }
+  }
+
+  // ── Sub-AC 7c-ii-B: Expose setters via imperative handle ─────────────────
+  useImperativeHandle(
+    ref,
+    () => ({
+      setViscosity(value: number) {
+        // Clamp to [0, Infinity) — negative viscosity is unphysical.
+        // Route through the tween layer so external callers also get smooth
+        // interpolation rather than a snap (Sub-AC 7c-iii-c).
+        startParamTween(viscosityRef, viscosityTweenRef, Math.max(0, value));
+      },
+      setTurbulence(value: number) {
+        // Clamp to [0, 1] — noiseMix is a blend weight in the shader.
+        // Route through the tween layer (Sub-AC 7c-iii-c).
+        startParamTween(turbulenceBaseRef, turbulenceTweenRef, Math.max(0, Math.min(1, value)));
+      },
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  // ── Sub-AC 7c-iii-b/c: Wire sector-entry events to fluid param updates ──────
+  //
+  // On each sector transition, retrieve the destination sector's seed-derived
+  // viscosity and turbulence values and pass them to the fluid simulation
+  // controller as TARGET parameters via the tween layer (Sub-AC 7c-iii-c).
+  //
+  // Sub-AC 7c-iii-c: Instead of snapping viscosityRef / turbulenceBaseRef
+  // directly (as in the former 7c-iii-b snap implementation), each target is
+  // now delivered via startParamTween(), which:
+  //   a. Captures the current live value as the tween's `from` (handles
+  //      mid-transition cancel+restart — no discontinuities on rapid hops).
+  //   b. Sets the desired `to` value.
+  //   c. Records wall-clock startMs so the 600 ms duration is real-time.
+  //
+  // Parameter mapping:
+  //   FluidParams.viscosity  → viscosityRef (direct — same physical domain, ν)
+  //   FluidParams.turbulence → turbulenceBaseRef (re-mapped to noiseMix ∈ [0,1])
+  //
+  // noiseMix re-mapping:
+  //   FluidParams.turbulence ∈ [FLUID_PARAM_RANGES.turbulence.min, .max]
+  //   → linearly scaled to [0, 1] for turbulenceBaseRef (body-force noiseMix).
+  //   Low-turbulence sectors (ε ≈ 0.10) → smooth sinusoidal Jupiter bands (0).
+  //   High-turbulence sectors (ε ≈ 0.55) → full noise-curl chaos (1).
+  //
+  // Also calls setFluidActiveSector() to keep the palette rendering in sync.
+  useEffect(() => {
+    const unsub = subscribeSectorEntry((col, row) => {
+      // 1. Retrieve seed-derived fluid params for the destination sector.
+      const { fluidParams } = getSectorInfo(col, row);
+
+      // 2. Start viscosity tween toward the sector's ν target.
+      //    startParamTween captures current viscosityRef.current as `from`,
+      //    cancelling any in-progress tween from a previous sector transition.
+      startParamTween(viscosityRef, viscosityTweenRef, Math.max(0, fluidParams.viscosity));
+
+      // 3. Re-map FluidParams.turbulence (vorticity confinement ε) → noiseMix [0,1].
+      //    Linear map: min → 0 (calm bands), max → 1 (full noise-curl chaos).
+      const tMin = FLUID_PARAM_RANGES.turbulence.min;
+      const tMax = FLUID_PARAM_RANGES.turbulence.max;
+      const noiseMixTarget = Math.max(0, Math.min(1,
+        (fluidParams.turbulence - tMin) / (tMax - tMin),
+      ));
+
+      // 4. Start turbulence tween toward the mapped noiseMix target.
+      startParamTween(turbulenceBaseRef, turbulenceTweenRef, noiseMixTarget);
+
+      // 5. Sync the active-sector palette to the new sector.
+      setFluidActiveSector(col, row);
+    });
+
+    return unsub;
+  // viscosityRef, turbulenceBaseRef, viscosityTweenRef, turbulenceTweenRef are
+  // stable refs; startParamTween is a local function defined in the same render
+  // scope — no additional deps needed.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const pointerRef = useRef({
     active: false,
@@ -1018,6 +1391,17 @@ export function FluidScene() {
       const state = stateRef.current;
       if (!state) return;
 
+      // ── Sub-AC 7c-iii-c: Advance fluid-parameter tweens ──────────────────────
+      //
+      // stepParamTweens() uses wall-clock ms (performance.now()) to advance the
+      // viscosityRef and turbulenceBaseRef live values toward their tween targets.
+      // Must run before any code that reads these refs (viscosity diffusion at
+      // Stage 5.5, turbulence body-force at Stage 2b-ii) so every GPU stage sees
+      // the freshest interpolated value on this frame.
+      //
+      // If no tween is active the call is a near-zero-cost branch (null check).
+      stepParamTweens();
+
       const { gl, programs, quad, gpu } = state;
       const { velocity, pressure, dye, divergence, vorticity } = gpu;
       const simW = gpu.width;
@@ -1109,6 +1493,10 @@ export function FluidScene() {
         gl.uniform1f(gl.getUniformLocation(prog, "u_dt"), dt);
         gl.uniform1f(gl.getUniformLocation(prog, "u_rdx"), rdx);
         gl.uniform1f(gl.getUniformLocation(prog, "u_dissipation"), VEL_DISSIPATION);
+        // u_velMax: velocity magnitude clamp — replaces the former compile-time
+        // constant VEL_MAX=50.0 in the advection shader.  Passed as a uniform so
+        // per-sector fluid params can tune the stability ceiling in the future.
+        gl.uniform1f(gl.getUniformLocation(prog, "u_velMax"), VEL_MAX_GPU);
         drawQuad(prog);
         swapPingPong(velocity);
       }
@@ -1154,11 +1542,18 @@ export function FluidScene() {
         gl.uniform1f(gl.getUniformLocation(prog, "u_forceScale"), micForceScale);
         gl.uniform1f(gl.getUniformLocation(prog, "u_forceFreq"), BODY_FORCE_FREQ);
         // u_noiseMix: blends smooth sinusoidal banding (0.0) → chaotic noise curl (1.0).
-        // At silence: 0.12 (clean Jupiter bands with organic micro-texture).
-        // At peak voice: 0.85 (full turbulent chaos across the entire display).
-        // micRms ∈ [0,1]; typical speech sits around 0.3–0.6 → noiseMix ≈ 0.47–0.61.
-        const noiseMix = 0.12 + micRms * 0.73;
+        // Sub-AC 7c-ii-B: base is now turbulenceBaseRef.current (runtime-settable via
+        // setTurbulence()) instead of the former hardcoded 0.12 constant.
+        // At silence + default baseline: 0.12 (clean Jupiter bands + organic micro-texture).
+        // At peak voice + default baseline: 0.85 (full turbulent chaos).
+        // micRms ∈ [0,1]; typical speech 0.3–0.6 → noiseMix ≈ baseline + 0.22–0.44.
+        const noiseMix = turbulenceBaseRef.current + micRms * 0.73;
         gl.uniform1f(gl.getUniformLocation(prog, "u_noiseMix"), noiseMix);
+        // u_noiseSpatialScale / u_noiseTimeScale: formerly compile-time constants
+        // NOISE_SPATIAL_SCALE=4.5 and NOISE_TIME_SCALE=0.07 inside the shader.
+        // Now CPU uniforms so per-sector turbulence params can vary noise character.
+        gl.uniform1f(gl.getUniformLocation(prog, "u_noiseSpatialScale"), NOISE_SPATIAL_SCALE);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_noiseTimeScale"), NOISE_TIME_SCALE);
         drawQuad(prog);
         swapPingPong(velocity);
       }
@@ -1281,6 +1676,10 @@ export function FluidScene() {
         gl.uniform2f(gl.getUniformLocation(prog, "u_texelSize"), texelX, texelY);
         gl.uniform1f(gl.getUniformLocation(prog, "u_epsilon"), CONFINEMENT_EPSILON);
         gl.uniform1f(gl.getUniformLocation(prog, "u_dt"), dt);
+        // u_velMax: velocity magnitude clamp — replaces the former compile-time
+        // constant 50.0 in the confinement shader.  Passed as a uniform so
+        // per-sector turbulence ranges can tune the stability ceiling in the future.
+        gl.uniform1f(gl.getUniformLocation(prog, "u_velMax"), VEL_MAX_GPU);
         drawQuad(prog);
         swapPingPong(velocity);
       }
@@ -1289,14 +1688,21 @@ export function FluidScene() {
       // Solves (I − ν·dt·∇²) u_new = u_old via N Jacobi iterations.
       // Borrows the divergence scratch buffer (safe: overwritten below in Stage 6).
       //
-      // α = 1/(VISCOSITY·dt) — configurable viscosity uniform passed to shader
+      // Sub-AC 7c-ii-B: viscosity is read from viscosityRef.current (runtime-
+      // settable via setViscosity()) rather than the module-level VISCOSITY const.
+      // Changing the ref value mid-simulation only adjusts α / rBeta on the next
+      // frame — no textures or programs are reallocated, producing a continuous
+      // parameter transition with zero restart artifacts.
+      //
+      // α = 1/(ν·dt) — configurable viscosity uniform passed to shader
       // rBeta = 1/(4+α)       — configurable normalization uniform passed to shader
       //
-      // Early-out: VISCOSITY=0 → no GPU work (inviscid case).
-      // At VISCOSITY=1e-4: α≈10000 >> 4 → near-identity transform; 20 iters accurate.
-      if (VISCOSITY > 0 && DIFFUSION_ITERATIONS > 0) {
-        const alpha = 1.0 / (VISCOSITY * dt);   // α = 1/(ν·dt) — configurable viscosity
-        const rBeta = 1.0 / (4.0 + alpha);       // 1/(4+α)       — normalization factor
+      // Early-out: ν=0 → no GPU work (inviscid case).
+      // At ν=1e-4: α≈10000 >> 4 → near-identity transform; 20 iters accurate.
+      const _runtimeViscosity = viscosityRef.current;
+      if (_runtimeViscosity > 0 && DIFFUSION_ITERATIONS > 0) {
+        const alpha = 1.0 / (_runtimeViscosity * dt); // α = 1/(ν·dt) — runtime viscosity
+        const rBeta = 1.0 / (4.0 + alpha);             // 1/(4+α)      — normalization factor
 
         // ── Pass A: Copy velocity.read → divergence (fixed source) ─────────────
         // Uses advectVel shader with dt=0 → uvBack = v_uv → passthrough copy.
@@ -1609,11 +2015,10 @@ export function FluidScene() {
             bindTex(dyeProg, "u_dye", dyeSrc.texture, 0);
 
             const { x: nozzleX, y: nozzleY } = getThrusterInjectionUV();
-            const acc = PALETTE_ACCENTS[paletteRef.current];
-            // Palette RGB is 0-255 — normalise to [0,1] for shader.
-            const cr = acc.r / 255;
-            const cg = acc.g / 255;
-            const cb = acc.b / 255;
+            // Sub-AC 7b-ii-B: Use active sector palette accent for contrail tint.
+            // sectorDyeAccentRef is updated lazily when the sector changes (same
+            // frame as display shader palette upload) so no per-frame allocation.
+            const [cr, cg, cb] = sectorDyeAccentRef.current;
 
             // Contrail radius + strength scale with thrust magnitude.
             // Higher strength = more dye injected per frame = longer visible residence.
@@ -1716,7 +2121,10 @@ export function FluidScene() {
         bindTex(prog, "u_dye", dyeSrc.texture, 0);
         // Reuse ANCHOR_POSITIONS from velocity anchor sites (same UV coords)
         gl.uniform2fv(gl.getUniformLocation(prog, "u_centers"), ANCHOR_POSITIONS);
-        gl.uniform3fv(gl.getUniformLocation(prog, "u_colors"),  ANCHOR_DYE_COLORS);
+        // Sub-AC 7b-ii-B: Use sector palette-derived band colors instead of
+        // hardcoded Jovian palette.  sectorAnchorDyeColorsRef is lazily updated
+        // on sector change — same cache as the display shader stop data.
+        gl.uniform3fv(gl.getUniformLocation(prog, "u_colors"),  sectorAnchorDyeColorsRef.current);
         gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),   AUTO_DYE_RADIUS);
         gl.uniform1f(gl.getUniformLocation(prog, "u_strength"), AUTO_DYE_STRENGTH);
         drawQuad(prog);
@@ -1739,12 +2147,20 @@ export function FluidScene() {
           gl.useProgram(prog);
           bindTex(prog, "u_dye", dyeSrc.texture, 0);
           gl.uniform2f(gl.getUniformLocation(prog, "u_center"),   ptr.x, ptr.y);
-          // Position-mapped dye color: x-position drives warm↔cool ratio,
-          // y-position drives luma (bright at top, deep at bottom).
-          // This produces spatially varied dye that cycles through the palette ramp.
-          const dyeR = 0.45 + ptr.x * 0.50;
-          const dyeG = 0.25 + ptr.y * 0.35;
-          const dyeB = 0.55 - ptr.x * 0.45;
+          // Sub-AC 7b-ii-B: Position-mapped dye blended toward sector palette
+          // accent.  The position-mapping retains spatial variety (luma varies
+          // with cursor position so the display palette ramp is fully explored),
+          // while tinting toward the sector accent hue so the pointer strokes
+          // visually belong to the current sector's color theme.
+          //
+          // Blend: 50 % position-map + 50 % sector accent.
+          const [acR, acG, acB] = sectorDyeAccentRef.current;
+          const posR = 0.45 + ptr.x * 0.50;
+          const posG = 0.25 + ptr.y * 0.35;
+          const posB = 0.55 - ptr.x * 0.45;
+          const dyeR = posR * 0.5 + acR * 0.5;
+          const dyeG = posG * 0.5 + acG * 0.5;
+          const dyeB = posB * 0.5 + acB * 0.5;
           gl.uniform3f(gl.getUniformLocation(prog, "u_color"),    dyeR, dyeG, dyeB);
           gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),   USER_DYE_RADIUS);
           gl.uniform1f(gl.getUniformLocation(prog, "u_strength"), USER_DYE_STRENGTH);
@@ -1782,11 +2198,15 @@ export function FluidScene() {
             gl.useProgram(prog);
             bindTex(prog, "u_dye", dyeSrc.texture, 0);
             gl.uniform2f(gl.getUniformLocation(prog, "u_center"),   tap.x, tap.y);
-            // Position-mapped colour: same formula as drag injection (Stage 9c)
-            // so taps blend naturally with hand-drawn strokes in the same region.
-            const tapDyeR = 0.45 + tap.x * 0.50;
-            const tapDyeG = 0.25 + tap.y * 0.35;
-            const tapDyeB = 0.55 - tap.x * 0.45;
+            // Sub-AC 7b-ii-B: Same sector-palette tint blend as drag injection
+            // (Stage 9c) so taps blend naturally with strokes in the same region.
+            const [tacR, tacG, tacB] = sectorDyeAccentRef.current;
+            const tapPosR = 0.45 + tap.x * 0.50;
+            const tapPosG = 0.25 + tap.y * 0.35;
+            const tapPosB = 0.55 - tap.x * 0.45;
+            const tapDyeR = tapPosR * 0.5 + tacR * 0.5;
+            const tapDyeG = tapPosG * 0.5 + tacG * 0.5;
+            const tapDyeB = tapPosB * 0.5 + tacB * 0.5;
             gl.uniform3f(gl.getUniformLocation(prog, "u_color"),    tapDyeR, tapDyeG, tapDyeB);
             gl.uniform1f(gl.getUniformLocation(prog, "u_radius"),   USER_DYE_RADIUS * 1.5);
             gl.uniform1f(gl.getUniformLocation(prog, "u_strength"), USER_DYE_STRENGTH);
@@ -2106,6 +2526,96 @@ export function FluidScene() {
         bindTex(prog, "u_velocity", getReadTarget(velocity).texture, 1);
         gl.uniform1i(gl.getUniformLocation(prog, "u_palette"), paletteRef.current);
         gl.uniform1f(gl.getUniformLocation(prog, "u_time"), t);
+
+        // ── Sub-AC 7b-ii-A: Sector palette uniform upload ─────────────────────
+        // Lazily recompute palette stop data when the active sector changes;
+        // upload the cached flat RGB array + stop count every frame.
+        //
+        // sectorSeed() is a cheap pure function — safe to call each frame just
+        // for the cache-validity comparison.  sectorPaletteFromCoords() is only
+        // called when the sector actually changes (normally once per warp).
+        {
+          const targetSeed = sectorSeed(
+            _fluidActiveSectorCol,
+            _fluidActiveSectorRow,
+          );
+          if (sectorPaletteUploadedSeedRef.current !== targetSeed) {
+            // Sector changed — recompute palette and flatten stops into Float32Array.
+            const pal = sectorPaletteFromCoords(
+              _fluidActiveSectorCol,
+              _fluidActiveSectorRow,
+            );
+            sectorPaletteStopCountRef.current = pal.count;
+            const buf = sectorPaletteStopsRef.current;
+            for (let si = 0; si < pal.count; si++) {
+              const stop = pal.stops[si];
+              buf[si * 3]     = stop.r;
+              buf[si * 3 + 1] = stop.g;
+              buf[si * 3 + 2] = stop.b;
+            }
+            sectorPaletteUploadedSeedRef.current = targetSeed;
+
+            // ── Sub-AC 7b-iii: Notify UI components of sector palette change ─────
+            // Updates CSS custom properties on :root and fans out to all
+            // subscribed React components (HUD, sector labels, dock overlays).
+            notifySectorAccentChange(
+              _fluidActiveSectorCol,
+              _fluidActiveSectorRow,
+            );
+
+            // ── Sub-AC 7b-ii-B: Update dye tint colors from sector palette ──────
+            // Cache accent + derived band colors so dye injection picks them up
+            // immediately on the same frame the sector changes.
+            //
+            // Accent: palette.accent is the mid-bright highlight stop — use as the
+            // primary "warm" hue for exhaust contrail and pointer injection.
+            sectorDyeAccentRef.current = [
+              pal.accent.r,
+              pal.accent.g,
+              pal.accent.b,
+            ];
+
+            // Band colors: 6 anchor sites get dark/light/dark/accent/dark/light
+            // pattern derived from the sector palette stops, matching the
+            // atmospheric band structure of the existing Jovian layout.
+            //
+            // stop[0]       → background / darkest  (cool belt analogue)
+            // stop[n-1]     → lightest               (warm zone analogue)
+            // palette.accent → mid-bright highlight  (GRS storm analogue)
+            const darkStop  = pal.stops[0];
+            const lightStop = pal.stops[pal.count - 1];
+            const accentCol = pal.accent;
+            const adc = sectorAnchorDyeColorsRef.current;
+            // Site 0 — north polar cap:       dark (belt)
+            adc[0]  = darkStop.r;  adc[1]  = darkStop.g;  adc[2]  = darkStop.b;
+            // Site 1 — north temperate jet:   light (zone)
+            adc[3]  = lightStop.r; adc[4]  = lightStop.g; adc[5]  = lightStop.b;
+            // Site 2 — north subtropical:     dark (belt)
+            adc[6]  = darkStop.r;  adc[7]  = darkStop.g;  adc[8]  = darkStop.b;
+            // Site 3 — equatorial/GRS zone:   accent (storm highlight)
+            adc[9]  = accentCol.r; adc[10] = accentCol.g; adc[11] = accentCol.b;
+            // Site 4 — south subtropical:     dark (belt)
+            adc[12] = darkStop.r;  adc[13] = darkStop.g;  adc[14] = darkStop.b;
+            // Site 5 — south temperate/polar: light (zone)
+            adc[15] = lightStop.r; adc[16] = lightStop.g; adc[17] = lightStop.b;
+          }
+
+          gl.uniform3fv(
+            gl.getUniformLocation(prog, "u_sectorPaletteStops"),
+            sectorPaletteStopsRef.current,
+          );
+          gl.uniform1i(
+            gl.getUniformLocation(prog, "u_sectorPaletteStopCount"),
+            sectorPaletteStopCountRef.current,
+          );
+          // Enable sector palette mode — procedural sector colors override
+          // the indexed static palettes (u_palette) for the sector grid system.
+          gl.uniform1i(
+            gl.getUniformLocation(prog, "u_useSectorPalette"),
+            1,
+          );
+        }
+
         drawQuad(prog);
       }
 
@@ -2626,6 +3136,13 @@ export function FluidScene() {
       <PhysicsPanel />
       {/* Rocket ship SVG overlay — spawns at random position on mount */}
       <RocketOverlay />
+      {/*
+        WarpCanvas — full-screen 2D canvas for hyperspace warp transitions.
+        z-index 30: above rocket (10) and sector label (25), below dock overlay (50).
+        blockInput=false by default → pass-through, fluid sim receives all events.
+        Future warp system will flip blockInput=true during active transitions.
+      */}
+      <WarpCanvas ref={warpCanvasRef} blockInput={false} />
       {/* Virtual joystick — touch-only, hidden on desktop */}
       <VirtualJoystick
         onMove={setJoystickInput}
@@ -2633,4 +3150,5 @@ export function FluidScene() {
       />
     </>
   );
-}
+  }
+);
