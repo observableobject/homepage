@@ -3506,10 +3506,17 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
           Home sector returns null (maximum minimalism per spec). */}
       <SectorLabel contentKey={currentContentKey} visible={dockPhase === "idle"} />
       {/* AC 10: Dock overlay — full-screen content view shell.
-          Placeholder content per sector; full dock/undock choreography in later AC. */}
+          Sub-AC 4.3: onPhaseTransitionEnd advances the phase state machine after
+          CSS opacity transitions complete, ensuring both open and close animations
+          play fully before the phase settles.  onUndockRequest initiates the close
+          animation (docked → undocking) rather than jumping straight to idle. */}
       <DockOverlay
         phase={dockPhase}
-        onUndockRequest={() => setDockPhase("idle")}
+        onUndockRequest={() => setDockPhase("undocking")}
+        onPhaseTransitionEnd={(completedPhase) => {
+          if (completedPhase === "docking")   setDockPhase("docked");
+          if (completedPhase === "undocking") setDockPhase("idle");
+        }}
       >
         <ContentShell contentKey={currentContentKey} />
       </DockOverlay>
