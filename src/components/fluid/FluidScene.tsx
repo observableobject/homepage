@@ -69,7 +69,7 @@ import { sectorPaletteFromCoords } from "@/lib/sectorPalette";
 import { HOME_SECTOR, sectorSeed, contentSectorKey } from "@/lib/sectorSeed";
 import type { ContentSectorKey } from "@/lib/sectorSeed";
 import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
-import { subscribeWarpSectorAdvance, subscribeWarpStart, subscribeWarpComplete } from "@/lib/warpGridNav";
+import { subscribeWarpSectorAdvance, subscribeWarpStart, subscribeWarpComplete, type WarpSectorContext } from "@/lib/warpGridNav";
 import { freezeGameLoop, unfreezeGameLoop, isGameFrozen } from "@/lib/gameLoopStore";
 import { getSectorInfo } from "@/lib/sectorData";
 import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
@@ -1222,6 +1222,15 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
     () => contentSectorKey(HOME_SECTOR[0], HOME_SECTOR[1])
   );
 
+  // ── Sub-AC 3c-i: Warp sector context ─────────────────────────────────────
+  // Tracks origin/destination sector pair for the active warp transition.
+  // Set synchronously at warp-start (IDLE→ENTRY) via subscribeWarpStart.
+  // Cleared at warp-complete (EXIT→IDLE).
+  // Passed as `sectorContext` prop to WarpEntryDistortion and WarpExitMaterialize
+  // so those components have the traversal vector available for direction-dependent
+  // visual effects (streak angle, iris offset, palette gradient).
+  const [warpSectorContext, setWarpSectorContext] = useState<WarpSectorContext | null>(null);
+
   // Dock/undock phase for the content overlay.
   // 'idle'     → no overlay (fluid sim visible, rocket flying)
   // 'docking'  → overlay fading in
@@ -1581,6 +1590,31 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       // Safety: always unfreeze on component unmount so a mid-warp unmount
       // doesn't leave the singleton in a permanently frozen state.
       unfreezeGameLoop();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Sub-AC 3c-i: Track warp sector context for prop passing ───────────────
+  //
+  // Subscribes to the warp lifecycle to maintain a React state copy of the
+  // current WarpSectorContext.  This is passed as a prop to WarpEntryDistortion
+  // and WarpExitMaterialize so those components have the origin/destination
+  // traversal vector available for direction-dependent visual effects.
+  //
+  // Note: the components also capture context synchronously from their own
+  // subscriptions (subscribeWarpStart / getActiveWarpContext) so they are never
+  // dependent on this React state for first-frame correctness.  The prop is
+  // the canonical data path for future reactive effects (e.g. Framer Motion
+  // variants keyed to direction).
+  useEffect(() => {
+    const unsubStart = subscribeWarpStart((fromCol, fromRow, toCol, toRow) => {
+      setWarpSectorContext({ fromCol, fromRow, toCol, toRow });
+    });
+    const unsubComplete = subscribeWarpComplete(() => {
+      setWarpSectorContext(null);
+    });
+    return () => {
+      unsubStart();
+      unsubComplete();
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -3666,14 +3700,22 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         CSS transform + filter on document.documentElement during each sector
         crossing.  Zero cost when idle.
       */}
-      <WarpEntryDistortion />
+      {/*
+        Sub-AC 3c-i: sectorContext passes the origin/destination sector pair
+        so WarpEntryDistortion can compute direction-dependent effects (streak
+        angle, barrel-distortion bias) from the traversal vector
+        (toCol−fromCol, toRow−fromRow).
+      */}
+      <WarpEntryDistortion sectorContext={warpSectorContext} />
       {/*
         Sub-AC 2d-i: New-sector materialize radial flash-to-clear effect.
         z-index 35: above WarpCanvas (30), below DockOverlay (50).
         Active only for 500 ms (EXIT phase) per sector crossing.
         Canvas is display:none when idle — zero rasterisation cost.
+        Sub-AC 3c-i: sectorContext passes origin/destination for future
+        direction-dependent iris positioning and palette gradient dissolve.
       */}
-      <WarpExitMaterialize />
+      <WarpExitMaterialize sectorContext={warpSectorContext} />
       {/* Virtual joystick — touch-only, hidden on desktop */}
       <VirtualJoystick
         onMove={setJoystickInput}

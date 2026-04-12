@@ -51,7 +51,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { subscribeSectorEntry } from "@/lib/sectorTransitionStore";
+import { subscribeWarpStart, type WarpSectorContext } from "@/lib/warpGridNav";
 import {
   WarpPhase,
   WARP_PHASE_DURATIONS_MS,
@@ -98,6 +98,24 @@ const BARREL_SCALE_PEAK = 0.05;
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
+// ─── Props ────────────────────────────────────────────────────────────────────
+
+export interface WarpEntryDistortionProps {
+  /**
+   * Origin/destination context for the current warp transition.
+   *
+   * Supplied by FluidScene from its `subscribeWarpStart` subscriber and passed
+   * down as React state.  Available throughout the ENTRY animation so that
+   * direction-dependent effects (e.g. streak angle, palette gradient) can be
+   * driven by the traversal vector `(toCol − fromCol, toRow − fromRow)`.
+   *
+   * `null` between transitions (IDLE phase).
+   */
+  sectorContext?: WarpSectorContext | null;
+}
+
+// ─── Component ────────────────────────────────────────────────────────────────
+
 /**
  * WarpEntryDistortion — mounts an invisible SVG filter and animates viewport-
  * level barrel distortion + chromatic aberration during the ENTRY phase.
@@ -107,8 +125,12 @@ const BARREL_SCALE_PEAK = 0.05;
  *
  * Mount anywhere inside the FluidScene tree — the filter is referenced by ID
  * from `document.documentElement.style.filter`, not by DOM hierarchy.
+ *
+ * @param sectorContext  Origin/destination sector pair for the active warp.
+ *                       Passed from FluidScene so direction-dependent visual
+ *                       effects can be driven by the traversal vector.
  */
-export function WarpEntryDistortion() {
+export function WarpEntryDistortion({ sectorContext = null }: WarpEntryDistortionProps) {
   /** SVG element containing the filter <defs>. */
   const svgRef         = useRef<SVGSVGElement>(null);
   /** feOffset for the red channel — dx/dy mutated each rAF tick. */
@@ -119,6 +141,21 @@ export function WarpEntryDistortion() {
   const rafRef         = useRef<number>(0);
   /** Whether an ENTRY animation is currently running. */
   const activeRef      = useRef<boolean>(false);
+  /**
+   * Ref-tracked mirror of the `sectorContext` prop.
+   *
+   * Updated synchronously both from the `subscribeWarpStart` callback (which
+   * fires at the same tick the animation begins) and from a `useEffect` when
+   * the React prop propagates.  The subscription update ensures the context is
+   * always current on the first rAF tick, even if the React render cycle has
+   * not completed yet.
+   */
+  const contextRef = useRef<WarpSectorContext | null>(sectorContext ?? null);
+
+  // Keep contextRef in sync with the prop across re-renders.
+  useEffect(() => {
+    contextRef.current = sectorContext ?? null;
+  }, [sectorContext]);
 
   useEffect(() => {
     const duration = WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY];
@@ -174,13 +211,26 @@ export function WarpEntryDistortion() {
     }
 
     /**
-     * Subscribe to sector-entry events and run the ENTRY-phase animation.
+     * Subscribe to warp-start events and run the ENTRY-phase animation.
+     *
+     * `subscribeWarpStart` fires at the IDLE→ENTRY boundary — the same moment
+     * as physical sector crossing — and delivers the full origin/destination
+     * context (fromCol, fromRow, toCol, toRow).  This replaces the earlier
+     * `subscribeSectorEntry` subscription which fired at the same time but
+     * carried no context.
+     *
+     * The context is captured into `contextRef` here (synchronously, before the
+     * first rAF tick) so it is always current when the animation loop reads it,
+     * even if the React prop has not yet propagated through the render cycle.
      *
      * Each sector crossing cancels any in-flight animation and restarts from t=0.
      * Uses the same ENTRY duration and easing as useWarpTransition so the
      * distortion is perfectly synchronised with the rocket's blur + scale effects.
      */
-    const unsub = subscribeSectorEntry(() => {
+    const unsub = subscribeWarpStart((fromCol, fromRow, toCol, toRow) => {
+      // Capture context synchronously — before the React prop update propagates
+      contextRef.current = { fromCol, fromRow, toCol, toRow };
+
       // Cancel any previous animation
       if (rafRef.current !== 0) {
         cancelAnimationFrame(rafRef.current);

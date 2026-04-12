@@ -90,6 +90,31 @@ import {
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 /**
+ * Origin/destination context for an in-flight warp transition.
+ *
+ * Produced by the navigation state machine at the moment the rocket crosses a
+ * sector boundary and consumed by warp transition components (WarpEntryDistortion,
+ * WarpExitMaterialize, WarpCanvas) that need both endpoints to compute
+ * direction-dependent visual effects (e.g. streak orientation, iris offset,
+ * colour gradient from origin palette to destination palette).
+ *
+ * Available via:
+ *   - `getActiveWarpContext()` — zero-overhead accessor for imperative rAF loops
+ *   - `subscribeWarpStart(cb)` — destructured from callback args in subscribers
+ *   - Props on warp transition components (passed from FluidScene React state)
+ */
+export interface WarpSectorContext {
+  /** Column of the sector the rocket is leaving (0-based, pre-wrap). */
+  fromCol: number;
+  /** Row of the sector the rocket is leaving (0-based, pre-wrap). */
+  fromRow: number;
+  /** Column of the sector the rocket is entering (0-based, pre-wrapped). */
+  toCol: number;
+  /** Row of the sector the rocket is entering (0-based, pre-wrapped). */
+  toRow: number;
+}
+
+/**
  * Callback fired at physical sector crossing (IDLE→ENTRY).
  *
  * @param fromCol  Origin sector column (the sector the rocket is leaving).
@@ -332,6 +357,44 @@ export function getWarpPhaseProgress(): number {
  */
 export function isWarpActive(): boolean {
   return _phase !== WarpPhase.IDLE;
+}
+
+/**
+ * Get the full origin/destination context for the in-flight warp transition.
+ *
+ * Returns a {@link WarpSectorContext} while any non-IDLE phase is active —
+ * i.e. from the moment `triggerCrossing()` is called until `_resetToIdle()`
+ * clears the state (after EXIT completes).
+ *
+ * Returns `null` when IDLE.
+ *
+ * Designed for use in:
+ *   - Imperative rAF loops inside warp effect renderers that need zero-overhead
+ *     polling without subscribing to the event stream.
+ *   - React state initialisation when a subscriber receives the warpStart event
+ *     but the component also needs a pull-based accessor.
+ *
+ * @example
+ * // In a rAF tick inside WarpEntryDistortion:
+ * const ctx = getActiveWarpContext();
+ * if (ctx) {
+ *   const dx = ctx.toCol - ctx.fromCol;
+ *   const dy = ctx.toRow - ctx.fromRow;
+ *   const angle = Math.atan2(dy, dx);
+ *   // ... direction-dependent streak orientation ...
+ * }
+ */
+export function getActiveWarpContext(): WarpSectorContext | null {
+  if (_originCol === null || _originRow === null ||
+      _pendingCol === null || _pendingRow === null) {
+    return null;
+  }
+  return {
+    fromCol: _originCol,
+    fromRow: _originRow,
+    toCol:   _pendingCol,
+    toRow:   _pendingRow,
+  };
 }
 
 // ─── Subscription API ─────────────────────────────────────────────────────────

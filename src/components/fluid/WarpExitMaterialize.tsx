@@ -59,7 +59,11 @@
  */
 
 import { useEffect, useRef } from "react";
-import { subscribeWarpSectorAdvance } from "@/lib/warpGridNav";
+import {
+  subscribeWarpSectorAdvance,
+  getActiveWarpContext,
+  type WarpSectorContext,
+} from "@/lib/warpGridNav";
 import {
   WarpPhase,
   WARP_PHASE_DURATIONS_MS,
@@ -104,15 +108,40 @@ const FEATHER_FRACTION = 0.25;
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
+// ─── Props ────────────────────────────────────────────────────────────────────
+
+export interface WarpExitMaterializeProps {
+  /**
+   * Origin/destination context for the current warp transition.
+   *
+   * Supplied by FluidScene from its `subscribeWarpStart` subscriber and passed
+   * down as React state.  Available throughout the EXIT animation so that
+   * direction-dependent effects (e.g. iris offset, palette gradient dissolve)
+   * can be driven by the traversal vector `(toCol − fromCol, toRow − fromRow)`.
+   *
+   * Note: the EXIT phase begins at the TUNNEL→EXIT boundary (after
+   * ENTRY_MS + TUNNEL_MS = 700 ms), so the context was set at warp-start and
+   * remains valid for the full exit animation.
+   *
+   * `null` between transitions (IDLE phase).
+   */
+  sectorContext?: WarpSectorContext | null;
+}
+
+// ─── Component ────────────────────────────────────────────────────────────────
+
 /**
  * WarpExitMaterialize — full-screen radial iris-open flash for the EXIT phase.
  *
  * Self-contained: renders its own full-screen canvas and manages all animation
  * imperatively.  Mount anywhere inside the FluidScene tree.
  *
- * No props — behaviour is entirely driven by the sector-entry event stream.
+ * @param sectorContext  Origin/destination sector pair for the active warp.
+ *                       Passed from FluidScene so direction-dependent visual
+ *                       effects (iris centre offset, palette gradient) can be
+ *                       driven by the traversal vector during the EXIT animation.
  */
-export function WarpExitMaterialize() {
+export function WarpExitMaterialize({ sectorContext = null }: WarpExitMaterializeProps) {
   /** The full-screen 2D canvas element. */
   const canvasRef = useRef<HTMLCanvasElement>(null);
   /** Active rAF handle — 0 = no frame scheduled. */
@@ -121,6 +150,20 @@ export function WarpExitMaterialize() {
   const timerRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** True while the EXIT animation rAF loop is running. */
   const activeRef = useRef<boolean>(false);
+  /**
+   * Ref-tracked mirror of the `sectorContext` prop.
+   *
+   * Updated from a `useEffect` when the React prop propagates, and also
+   * captured synchronously from `getActiveWarpContext()` inside the
+   * `subscribeWarpSectorAdvance` callback so it is always current when the
+   * EXIT rAF loop begins — regardless of React render scheduling.
+   */
+  const contextRef = useRef<WarpSectorContext | null>(sectorContext ?? null);
+
+  // Keep contextRef in sync with the prop across re-renders.
+  useEffect(() => {
+    contextRef.current = sectorContext ?? null;
+  }, [sectorContext]);
 
   useEffect(() => {
     /**
@@ -242,9 +285,19 @@ export function WarpExitMaterialize() {
     // moment the EXIT animation should begin.  No setTimeout delay needed here;
     // the phase-state machine in warpGridNav.ts handles the timing.
     //
-    // Replaces the previous subscribeSectorEntry + setTimeout(EXIT_DELAY_MS)
-    // pattern with a clean, phase-aligned subscription.
+    // Sub-AC 3c-i: Capture origin/destination context from getActiveWarpContext()
+    // synchronously inside this callback.  The navigation state machine keeps
+    // _originCol/_pendingCol alive through EXIT, so getActiveWarpContext() returns
+    // a valid WarpSectorContext here even though the advance fires after
+    // ENTRY + TUNNEL has elapsed.  This supplements the React prop (contextRef)
+    // which may not yet reflect the current warp if the render cycle is behind.
     const unsub = subscribeWarpSectorAdvance(() => {
+      // Capture context synchronously from the nav state machine (always current)
+      const activeCtx = getActiveWarpContext();
+      if (activeCtx !== null) {
+        contextRef.current = activeCtx;
+      }
+
       // Cancel any previous in-flight animation (rapid sector hops)
       if (rafRef.current !== 0) {
         cancelAnimationFrame(rafRef.current);
