@@ -6,6 +6,7 @@ import { MicIndicator } from "@/components/ui/MicIndicator";
 import { MobileHUD } from "./MobileHUD";
 import { RocketOverlay } from "./RocketOverlay";
 import { WarpCanvas, WarpCanvasHandle } from "./WarpCanvas";
+import { OverlayGLCanvas, OverlayGLCanvasHandle } from "./OverlayGLCanvas";
 import { VirtualJoystick } from "./VirtualJoystick";
 import {
   setJoystickInput,
@@ -1156,6 +1157,8 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   const canvasHandleRef = useRef<FluidCanvasHandle>(null);
   /** Warp canvas handle — imperative access for hyperspace transition drawing. */
   const warpCanvasRef   = useRef<WarpCanvasHandle>(null);
+  /** Overlay GL canvas handle — full-screen WebGL overlay for shader effects (warp, dock). */
+  const overlayGLRef    = useRef<OverlayGLCanvasHandle>(null);
   const [unsupported, setUnsupported] = useState(false);
 
   // ── AC 10: Content sector state ───────────────────────────────────────────
@@ -3498,6 +3501,21 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         Future warp system will flip blockInput=true during active transitions.
       */}
       <WarpCanvas ref={warpCanvasRef} blockInput={false} />
+      {/*
+        Sub-AC 2c-i: Full-screen WebGL overlay canvas for shader-based effects.
+        z-index 28: above sector label (25) and rocket SVG (10), below 2D
+        warp canvas (30) and dock overlay (50).
+        alpha:true — transparent compositing above fluid sim.
+        blockInput:false — pass-through, fluid sim receives all pointer events.
+        No visual content rendered yet — overlay scaffolding only.
+      */}
+      <OverlayGLCanvas
+        ref={overlayGLRef}
+        alpha={true}
+        antialias={true}
+        preserveDrawingBuffer={false}
+        blockInput={false}
+      />
       {/*
         Sub-AC 2b-ii: Viewport-level barrel distortion + chromatic aberration
         for the ENTRY phase.  Renders a hidden SVG filter definition and drives
