@@ -116,6 +116,8 @@ import {
 import {
   buildDissolveProgram,
   type DissolveProgramHandle,
+  buildFluidDissolveProgram,
+  type FluidDissolveProgramHandle,
 } from "./overlayShaders";
 import { subscribeDockReady } from "@/lib/proximityStore";
 
@@ -1301,6 +1303,38 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
    */
   const dockPhaseRef = useRef<DockPhase>("idle");
   dockPhaseRef.current = dockPhase;
+
+  // ── Sub-AC 2a-iii-B: Fluid-dissolve composite pipeline resources ─────────────
+  //
+  // The composite shader (FLUID_DISSOLVE_FRAG_SRC_300) reads the live fluid
+  // simulation dye texture as u_dye and renders an alpha-masked dispersal layer
+  // to an offscreen framebuffer sized to the content panel (full viewport).
+  //
+  // This pass runs in the MAIN FluidCanvas GL context — the only context that
+  // has direct access to the fluid simulation's dye texture.  The output FBO is
+  // then composited to the screen as Pass 4 with premultiplied-alpha blending,
+  // adding organic ink-driven patterns to the dock/undock transition.
+  //
+  // Resources live in refs (not state) to avoid React re-renders on the hot path.
+
+  /**
+   * Compiled fluid-dissolve composite shader program (reads fluid dye as u_dye).
+   * Built once in handleReady against the main FluidCanvas WebGL2 context.
+   */
+  const fluidDispersalProgRef = useRef<FluidDissolveProgramHandle | null>(null);
+  /**
+   * Offscreen RGBA8 framebuffer sized to the content panel (= full viewport).
+   * The fluid-dissolve composite renders here; the result is alpha-blended to
+   * the screen as a final pass each dock/undock frame.
+   */
+  const dispersalTargetRef = useRef<PostProcessTarget | null>(null);
+  /**
+   * Fullscreen quad VBO for the dispersal pass.
+   * Uses the a_position attribute convention (overlay shader vertex contract),
+   * distinct from the simulation quad (a_position) and the post-process quad (a_pos).
+   * Four vertices in TRIANGLE_STRIP order: BL(-1,-1), BR(1,-1), TL(-1,1), TR(1,1).
+   */
+  const dispersalQuadVboRef = useRef<WebGLBuffer | null>(null);
 
   const stateRef = useRef<SimState | null>(null);
   const rafRef = useRef<number>(0);
@@ -3235,6 +3269,170 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         // rendered directly to screen (outputFbo = null) above — no further action.
       }
 
+      // ── Sub-AC 2a-iii-B: Fluid-dissolve composite pass ───────────────────────
+      //
+      // Two-step pass active only during dock/undock transitions (progress > 0):
+      //
+      //   Pass A — Render fluid-dissolve composite to dispersalTarget FBO:
+      //     Binds the live fluid simulation dye texture as u_dye (TEXTURE0).
+      //     The FLUID_DISSOLVE_FRAG_SRC shader combines the ink-density threshold
+      //     sweep (driven by dye luminance) with the geometric radial wave-front
+      //     fallback, producing an organic alpha-masked dispersal layer whose
+      //     shape follows the actual fluid flow patterns.
+      //
+      //   Pass B — Composite dispersalTarget texture → screen:
+      //     Reads the dispersalTarget.texture via a passthrough PostProcess
+      //     composite, with premultiplied-alpha blending enabled so the dispersal
+      //     layer floats above the existing fluid sim output without replacing it.
+      //     u_effect = 0 → COMPOSITE_FRAG_SRC is a simple passthrough.
+      //
+      // Falls back gracefully when any resource is unavailable — transition still
+      // works via the OverlayGLCanvas basic dissolve (Sub-AC 2a-ii, z-28).
+      //
+      // GL state contract:
+      //   - Enters with gl.bindFramebuffer == null (screen), blending disabled.
+      //   - Exits  with gl.bindFramebuffer == null (screen), blending disabled.
+      //   - Restores active texture unit to TEXTURE0 after pass.
+      {
+        const dissolveProgress = dissolveProgressRef.current;
+        const fluidDispersalProg = fluidDispersalProgRef.current;
+        const dispersalTarget    = dispersalTargetRef.current;
+        const dispersalVbo       = dispersalQuadVboRef.current;
+        const ppQuad             = ppQuadRef.current;
+        const gpu                = stateRef.current?.gpu;
+        // Recompute screen dimensions (canvasHandleRef is always accessible here).
+        const canvasHandle2 = canvasHandleRef.current;
+        const screenW       = canvasHandle2?.width  ?? gl.drawingBufferWidth;
+        const screenH       = canvasHandle2?.height ?? gl.drawingBufferHeight;
+
+        if (
+          dissolveProgress > 0.001 &&
+          fluidDispersalProg &&
+          dispersalTarget &&
+          dispersalVbo &&
+          gpu
+        ) {
+          const dyeTexture = getReadTarget(gpu.dye).texture;
+          const origin     = dissolveOriginRef.current;
+
+          // ── Pass A: Fluid-dissolve composite → dispersalTarget FBO ─────────
+          //
+          // Bind the dispersal FBO and clear it — RGBA8, same dimensions as the
+          // viewport (content panel = full-screen overlay at fixed inset:0).
+          gl.bindFramebuffer(gl.FRAMEBUFFER, dispersalTarget.fbo);
+          gl.viewport(0, 0, dispersalTarget.width, dispersalTarget.height);
+          gl.clearColor(0.0, 0.0, 0.0, 0.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+
+          gl.useProgram(fluidDispersalProg.program);
+
+          // Bind fluid simulation dye texture to TEXTURE0 as u_dye.
+          // The dye texture is RGBA32F (or RGBA16F) from fluidPingPong; the
+          // shader reads RGB for ink colour and computes perceptual luminance
+          // as the ink-density signal for the threshold sweep.
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, dyeTexture);
+          if (fluidDispersalProg.uniforms.u_dye !== null) {
+            gl.uniform1i(fluidDispersalProg.uniforms.u_dye, 0);
+          }
+
+          // Standard overlay uniforms.
+          if (fluidDispersalProg.uniforms.u_time !== null) {
+            gl.uniform1f(fluidDispersalProg.uniforms.u_time, t);
+          }
+          if (fluidDispersalProg.uniforms.u_resolution !== null) {
+            gl.uniform2f(
+              fluidDispersalProg.uniforms.u_resolution,
+              dispersalTarget.width,
+              dispersalTarget.height,
+            );
+          }
+          if (fluidDispersalProg.uniforms.u_progress !== null) {
+            gl.uniform1f(fluidDispersalProg.uniforms.u_progress, dissolveProgress);
+          }
+
+          // Dissolve-specific uniforms.
+          if (fluidDispersalProg.uniforms.u_dissolve !== null) {
+            gl.uniform1f(fluidDispersalProg.uniforms.u_dissolve, dissolveProgress);
+          }
+          if (fluidDispersalProg.uniforms.u_dock_origin !== null) {
+            // origin.x/y are already in UV [0,1]² (bottom-left convention),
+            // matching the overlay vertex shader's UV output.
+            gl.uniform2f(
+              fluidDispersalProg.uniforms.u_dock_origin,
+              origin.x,
+              origin.y,
+            );
+          }
+
+          // Draw the fullscreen quad.
+          // The fluid-dissolve shader uses a_position (overlay convention);
+          // we bind the dispersalVbo and set up the attribute manually.
+          // Unbind any VAO first to avoid contaminating the sim quad's state.
+          gl.bindVertexArray(null);
+          const posLoc = fluidDispersalProg.attribs.a_position;
+          if (posLoc >= 0) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, dispersalVbo);
+            gl.enableVertexAttribArray(posLoc);
+            gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+            // Dispersal FBO write: no blending needed — writing to a cleared FBO.
+            gl.disable(gl.BLEND);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            // Clean up attribute state before leaving this block.
+            gl.disableVertexAttribArray(posLoc);
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          }
+          gl.useProgram(null);
+
+          // ── Pass B: Composite dispersalTarget texture → screen ───────────────
+          //
+          // Use the existing post-process composite infrastructure (ppQuad + a
+          // passthrough COMPOSITE_FRAG_SRC call at u_effect=0) so the dispersal
+          // layer lands at exact 1:1 pixel coverage over the screen buffer.
+          //
+          // Premultiplied-alpha blending: the fluid-dissolve shader outputs
+          //   vec4(colour × alpha, alpha)
+          // so ONE / ONE_MINUS_SRC_ALPHA correctly floats the dispersal layer
+          // above the existing fluid sim content without a premultiplication step.
+          if (ppQuad) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, screenW, screenH);
+
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(
+              gl.ONE, gl.ONE_MINUS_SRC_ALPHA,   // RGB: premultiplied alpha blend
+              gl.ONE, gl.ONE_MINUS_SRC_ALPHA,   // A:   same
+            );
+
+            // renderPostProcessComposite with the chroma program at u_effect=0
+            // is a pure passthrough — samples dispersalTarget.texture at v_uv and
+            // outputs unchanged.  The blend state above composites it to screen.
+            const chromaProg = ppChromaProgRef.current;
+            if (chromaProg) {
+              renderPostProcessComposite(
+                gl, chromaProg, ppQuad,
+                dispersalTarget.texture,
+                screenW, screenH,
+                t,
+                0.0,   // u_effect = 0 → passthrough (no extra chromatic split)
+              );
+            }
+
+            gl.disable(gl.BLEND);
+          }
+
+          // Restore framebuffer and viewport to screen for subsequent passes.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, screenW, screenH);
+
+          // Restore texture unit to TEXTURE0 (clean state for subsequent passes).
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+      }
+
       // ── Sub-AC 3c-iii: Drive _wormholeTunnelProgress from warp phase state ─────
       //
       // The wormhole canvas renderer reads _wormholeTunnelProgress each tick.
@@ -3673,6 +3871,60 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         }
       }
 
+      // ── Sub-AC 2a-iii-B: Fluid-dissolve composite pipeline init ────────────────
+      //
+      // Compiled against the main FluidCanvas WebGL2 context so the shader has
+      // direct access to the dye texture (gpu.dye.read.texture) without any
+      // cross-context copy.  The dispersalTarget FBO is viewport-sized (same
+      // dimensions as sceneTarget) so the dispersal layer composites at 1:1
+      // pixel coverage with the rest of the pipeline.
+      //
+      // Failure is non-fatal — the dock/undock transition still works via the
+      // OverlayGLCanvas basic dissolve pass (Sub-AC 2a-ii).
+      {
+        const w = handle.width  || gl.drawingBufferWidth;
+        const h = handle.height || gl.drawingBufferHeight;
+
+        // Compile the composite shader (WebGL2 — FluidCanvas always acquires WebGL2).
+        const fluidDispersalProg = buildFluidDissolveProgram(gl, true);
+
+        if (!fluidDispersalProg) {
+          console.warn(
+            "[FluidSim] Fluid-dissolve composite shader init failed — " +
+            "ink-driven dispersal layer disabled for dock/undock transitions."
+          );
+        } else {
+          // Offscreen RGBA8 FBO sized to viewport (= content panel dimensions).
+          // RGBA8 matches sceneTarget/blurTarget format — no extension required.
+          const dispersalTarget = createPostProcessTarget(gl, w, h);
+
+          // Fullscreen quad VBO for TRIANGLE_STRIP (a_position attribute convention).
+          // BL(-1,-1), BR(1,-1), TL(-1,1), TR(1,1) — same layout as the overlay
+          // dissolve quad (dissolveQuadVboRef) but in the main GL context.
+          const quadData = new Float32Array([-1, -1,  1, -1,  -1, 1,  1, 1]);
+          const dispersalVbo = gl.createBuffer();
+          if (dispersalVbo) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, dispersalVbo);
+            gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.STATIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          }
+
+          if (!dispersalTarget || !dispersalVbo) {
+            console.warn(
+              "[FluidSim] Dispersal FBO/quad allocation failed — " +
+              "ink-driven dispersal layer disabled."
+            );
+            if (dispersalTarget) destroyPostProcessTarget(gl, dispersalTarget);
+            if (dispersalVbo)    gl.deleteBuffer(dispersalVbo);
+            gl.deleteProgram(fluidDispersalProg.program);
+          } else {
+            fluidDispersalProgRef.current = fluidDispersalProg;
+            dispersalTargetRef.current    = dispersalTarget;
+            dispersalQuadVboRef.current   = dispersalVbo;
+          }
+        }
+      }
+
       rafRef.current = requestAnimationFrame(renderFrame);
 
       // ── Sub-AC 7a-i: Native touch event listeners ────────────────────────
@@ -3889,6 +4141,10 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
     if (ppBlurTargetRef.current) {
       resizePostProcessTarget(gl, ppBlurTargetRef.current, width, height);
     }
+    // Sub-AC 2a-iii-B: Resize dispersal FBO to match new viewport / content panel.
+    if (dispersalTargetRef.current) {
+      resizePostProcessTarget(gl, dispersalTargetRef.current, width, height);
+    }
   }, []);
 
   // ─── Pointer interaction ──────────────────────────────────────────────────
@@ -4074,6 +4330,17 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       ppBlurProgRef.current     = null;
       ppChromaProgRef.current   = null;
       ppQuadRef.current         = null;
+
+      // ── Sub-AC 2a-iii-B: Destroy fluid-dissolve composite resources ──────────
+      if (dispersalTargetRef.current)
+        destroyPostProcessTarget(gl, dispersalTargetRef.current);
+      if (fluidDispersalProgRef.current)
+        gl.deleteProgram(fluidDispersalProgRef.current.program);
+      if (dispersalQuadVboRef.current)
+        gl.deleteBuffer(dispersalQuadVboRef.current);
+      dispersalTargetRef.current    = null;
+      fluidDispersalProgRef.current = null;
+      dispersalQuadVboRef.current   = null;
 
       // ── Sub-AC 2a-ii: Dissolve overlay GPU resource cleanup ───────────────
       // The overlay GL context is owned by OverlayGLCanvas — we only hold
