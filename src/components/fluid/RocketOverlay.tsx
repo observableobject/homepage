@@ -42,7 +42,7 @@ import {
   subscribeSectorEntry,
 } from "@/lib/sectorTransitionStore";
 import { useWarpTransition } from "@/hooks/useWarpTransition";
-import { WarpPhase } from "@/lib/warpPhase";
+import { WarpPhase, WARP_PHASE_DURATIONS_MS } from "@/lib/warpPhase";
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -338,6 +338,37 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
   /** Stable reference to warp.start() — always points to the current callback. */
   const warpStartRef = useRef<() => void>(() => {});
 
+  // ── Sub-AC 2d-ii: Re-entry position snap ──────────────────────────────────
+
+  /**
+   * Computed entry UV position for the current warp transition.
+   *
+   * Set at boundary-crossing time to the rocket's wrapped position (= the
+   * opposite edge of the new sector, preserving the overshoot fraction).
+   * Cleared when the EXIT phase begins and the position freeze lifts.
+   *
+   * Format: { x, y } in UV space [0,1]² — already wrapped.
+   * null = no warp in progress.
+   */
+  const warpEntryPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  /**
+   * True while the rocket position should be held at the entry edge.
+   *
+   * Set true at boundary crossing → warp ENTRY starts.
+   * Set false at EXIT phase onset (ENTRY_MS + TUNNEL_MS after crossing).
+   * While true, position integration is skipped and the rocket is pinned
+   * to warpEntryPosRef so it appears at the correct opposite edge when
+   * the WarpExitMaterialize iris-open reveals the new sector.
+   */
+  const warpFrozenRef = useRef<boolean>(false);
+
+  /**
+   * setTimeout handle for the EXIT-phase unfreeze.
+   * Cleared and reset on each new sector crossing to prevent overlapping timers.
+   */
+  const warpSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Warp transition hook — drives phase sequencing via its own rAF loop.
   // Phase + easedProgress are synced to refs (see useEffect below) so the
   // rAF callback can read them without triggering extra re-renders.
@@ -357,18 +388,50 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     warpStartRef.current    = warp.start;
   });
 
-  // ── Sub-AC 2b-i: Sector crossing → trigger warp entry sequence ────────────
+  // ── Sub-AC 2b-i + 2d-ii: Sector crossing → warp entry + re-entry snap ────
   // Subscribe to sector-entry events (emitted by this component's rAF tick
-  // when the toroidal wrap fires).  The callback starts the warp hook's
-  // ENTRY → TUNNEL → EXIT sequence, which drives warpPhaseRef/warpProgressRef.
+  // when the toroidal wrap fires).
+  //
+  // Two things happen per sector crossing:
+  //   1. Warp ENTRY → TUNNEL → EXIT sequence starts (Sub-AC 2b-i).
+  //   2. A timer fires at ENTRY_MS + TUNNEL_MS to unfreeze the rocket position
+  //      (Sub-AC 2d-ii) — see warpFrozenRef / warpEntryPosRef comments above.
   //
   // warpStartRef is always current — safe to call from a stable callback
   // (empty dependency array is intentional).
   useEffect(() => {
     const unsub = subscribeSectorEntry(() => {
+      // 1. Start warp animation sequence
       warpStartRef.current();
+
+      // 2. Sub-AC 2d-ii: clear any in-flight unfreeze timer and schedule a new one.
+      //    Delay = ENTRY duration + TUNNEL duration — this is the exact moment the
+      //    EXIT phase begins, when WarpExitMaterialize fires its white flash.
+      //    At that instant we lift the position freeze: the rocket is already at the
+      //    entry edge (pinned by warpFrozenRef), and the iris-open will reveal it there.
+      if (warpSnapTimerRef.current !== null) {
+        clearTimeout(warpSnapTimerRef.current);
+      }
+      const exitDelayMs =
+        WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
+        WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL];
+
+      warpSnapTimerRef.current = setTimeout(() => {
+        warpFrozenRef.current   = false;
+        warpEntryPosRef.current = null;
+        warpSnapTimerRef.current = null;
+      }, exitDelayMs);
     });
-    return unsub;
+    return () => {
+      unsub();
+      // Cancel pending unfreeze timer on unmount
+      if (warpSnapTimerRef.current !== null) {
+        clearTimeout(warpSnapTimerRef.current);
+        warpSnapTimerRef.current = null;
+      }
+      warpFrozenRef.current   = false;
+      warpEntryPosRef.current = null;
+    };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Sector palette color sync ──────────────────────────────────────────
@@ -605,8 +668,27 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     // Wake injection (fluid → rocket) is handled in FluidScene.tsx Stage 5.6.D,
     // which reads rocketState.vx/vy and injects them into the GPU velocity field
     // via the addForces Gaussian splat program — completing the two-way coupling.
-    rocketState.x += rocketState.vx * dt;
-    rocketState.y += rocketState.vy * dt;
+    //
+    // ── Sub-AC 2d-ii: Position freeze during warp ────────────────────────
+    // While warpFrozenRef is true (ENTRY + TUNNEL phases, 700 ms), skip position
+    // integration and pin the rocket to the entry edge so it doesn't drift
+    // across the new sector before the EXIT iris-open reveals it there.
+    //
+    // Velocity and heading continue to update normally so the player can pre-aim
+    // before the warp completes — the motion state is preserved, only the
+    // position is held.
+    if (!warpFrozenRef.current) {
+      rocketState.x += rocketState.vx * dt;
+      rocketState.y += rocketState.vy * dt;
+    } else {
+      // Frozen: pin to recorded entry position each tick (guards against any
+      // edge-case mutation from external systems writing to rocketState directly).
+      const ep = warpEntryPosRef.current;
+      if (ep) {
+        rocketState.x = ep.x;
+        rocketState.y = ep.y;
+      }
+    }
 
     // ── Sub-AC 7c-iii-b: Sector-boundary crossing detection ──────────────
     // Before the toroidal wrap, check if the new position has crossed a grid
@@ -616,12 +698,19 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     // UV convention: x ∈ [0,1] left→right, y ∈ [0,1] bottom→top.
     // Grid row convention: row 0 = top of grid (screen-space).
     //
-    //   | Exit direction | Enters   | col/row delta |
-    //   |----------------|----------|---------------|
-    //   | right  (x ≥ 1) | x = 0    | col + 1       |
-    //   | left   (x < 0) | x = 1    | col − 1       |
-    //   | top    (y ≥ 1) | y = 0    | row − 1       |
-    //   | bottom (y < 0) | y = 1    | row + 1       |
+    //   | Exit direction | Enters            | col/row delta |
+    //   |----------------|-------------------|---------------|
+    //   | right  (x ≥ 1) | left edge  (x→0+) | col + 1       |
+    //   | left   (x < 0) | right edge (x→1−) | col − 1       |
+    //   | top    (y ≥ 1) | bottom     (y→0+) | row − 1       |
+    //   | bottom (y < 0) | top        (y→1−) | row + 1       |
+    //
+    // Sub-AC 2d-ii: at crossing time we also compute the exact entry UV
+    // position — the fraction of overshoot past the boundary, mapped to the
+    // opposite edge — and store it in warpEntryPosRef.  The rocket is then
+    // frozen at this position for ENTRY + TUNNEL (700 ms) so that when the
+    // EXIT white-flash iris-open begins, the rocket is already at the correct
+    // edge of the new sector, pointing in the same heading it had at crossing.
     {
       const [curCol, curRow] = getCurrentSector();
       let dCol = 0;
@@ -632,11 +721,34 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
       else if (rocketState.y < 0)  dRow = +1;
 
       if (dCol !== 0 || dRow !== 0) {
+        // ── Sub-AC 2d-ii: compute opposite-edge entry position ──────────
+        //
+        // The entry position is the overshoot past the crossed boundary,
+        // mapped to the corresponding entry edge of the new sector:
+        //
+        //   Exited RIGHT  (x ≥ 1): entry x = x − 1  (distance from left edge)
+        //   Exited LEFT   (x < 0): entry x = x + 1  (distance from right edge)
+        //   Exited TOP    (y ≥ 1): entry y = y − 1  (distance from bottom edge)
+        //   Exited BOTTOM (y < 0): entry y = y + 1  (distance from top edge)
+        //
+        // This is equivalent to ((pos % 1) + 1) % 1 but expressed explicitly
+        // per-axis so it reads as intentional calculation, not a fallback modulo.
+        const entryX = ((rocketState.x % 1) + 1) % 1;
+        const entryY = ((rocketState.y % 1) + 1) % 1;
+
+        // Record entry position and freeze.  Heading (angle) is preserved —
+        // the rocket continues in the same direction through the warp gate.
+        warpEntryPosRef.current = { x: entryX, y: entryY };
+        warpFrozenRef.current   = true;
+
         emitSectorEntry(curCol + dCol, curRow + dRow);
       }
     }
 
-    // Toroidal boundary wrap — screensaver style, no hard walls
+    // Toroidal boundary wrap — brings any out-of-bounds position back in-range.
+    // When the rocket is frozen this is a no-op (entry pos already in [0,1]).
+    // When unfrozen, it handles any rare edge-case where the rocket exits
+    // during a frame where warpFrozen was just lifted.
     rocketState.x = ((rocketState.x % 1) + 1) % 1;
     rocketState.y = ((rocketState.y % 1) + 1) % 1;
 
