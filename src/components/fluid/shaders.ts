@@ -101,6 +101,10 @@ uniform vec2      u_texelSize;  // 1.0 / vec2(width, height)
 uniform float     u_dt;         // simulation timestep scalar
 uniform float     u_rdx;        // 1.0 / dx (unused in Euler path, kept for interface compat)
 uniform float     u_dissipation;// velocity dissipation ∈ (0, 1) — damps energy each step
+// Maximum velocity magnitude (grid-cells/step) before the cell is clamped.
+// Sourced from CPU uniform so per-sector turbulence ranges can tune the cap.
+// Default = 50.0 (far above realistic equilibrium ≈ 1.76 at 4× speed).
+uniform float     u_velMax;     // velocity magnitude clamp (grid-cells/step)
 
 out vec4 outColor;
 
@@ -113,15 +117,12 @@ vec2 safeVel(vec2 v) {
   return (isnan(v.x) || isnan(v.y) || isinf(v.x) || isinf(v.y)) ? vec2(0.0) : v;
 }
 
-// Maximum velocity magnitude (grid-cells/step) before the cell is considered
-// blown-up and clamped.  Far above any realistic simulation value (equilibrium
-// ≈ 1.76 at 4× speed) but catches runaway accumulation before NaN occurs.
-const float VEL_MAX = 50.0;
-
-// Clamp velocity magnitude to VEL_MAX while preserving direction.
+// Clamp velocity magnitude to u_velMax while preserving direction.
+// u_velMax replaces the former compile-time constant VEL_MAX = 50.0 so the
+// cap can be varied per-sector without recompiling the shader program.
 vec2 clampVel(vec2 v) {
   float vLen = length(v);
-  return (vLen > VEL_MAX) ? v * (VEL_MAX / vLen) : v;
+  return (vLen > u_velMax) ? v * (u_velMax / vLen) : v;
 }
 
 void main() {
@@ -306,11 +307,16 @@ export const BODY_FORCE_FRAG = /* glsl */ `#version 300 es
 precision highp float;
 
 in vec2 v_uv;
-uniform sampler2D u_velocity;   // velocity field to accumulate force into
-uniform float     u_time;       // elapsed seconds
-uniform float     u_forceScale; // overall amplitude multiplier
-uniform float     u_forceFreq;  // sinusoidal spatial frequency base (radians / UV unit)
-uniform float     u_noiseMix;   // blend: 0 = pure sine, 1 = pure noise curl
+uniform sampler2D u_velocity;        // velocity field to accumulate force into
+uniform float     u_time;            // elapsed seconds
+uniform float     u_forceScale;      // overall amplitude multiplier
+uniform float     u_forceFreq;       // sinusoidal spatial frequency base (radians / UV unit)
+uniform float     u_noiseMix;        // blend: 0 = pure sine, 1 = pure noise curl
+// ── Turbulence-shaping uniforms (formerly compile-time constants) ─────────────
+// Sourced from CPU each frame so per-sector fluid params can vary noise character
+// without recompiling the shader.  Default values reproduce the original behaviour.
+uniform float     u_noiseSpatialScale; // noise cell size in UV space; default 4.5
+uniform float     u_noiseTimeScale;    // noise temporal drift rate;   default 0.07
 
 out vec4 outColor;
 
@@ -394,9 +400,9 @@ float valueNoise3(vec3 p) {
 // add fine-scale detail to the large-scale curl field, producing nested
 // eddies reminiscent of Jupiter's cloud systems and lava-lamp streaks.
 
-const float NOISE_SPATIAL_SCALE = 4.5;
-const float NOISE_TIME_SCALE    = 0.07;
-const float NOISE_EPS           = 0.012;
+// NOISE_SPATIAL_SCALE and NOISE_TIME_SCALE replaced by uniforms (u_noiseSpatialScale,
+// u_noiseTimeScale) so per-sector turbulence params can vary these without recompile.
+const float NOISE_EPS = 0.012; // finite-difference step in noise space — numerical precision const
 
 // fbmNoise3: Two-octave fractional Brownian motion for richer curl texture.
 float fbmNoise3(vec3 p) {
@@ -407,11 +413,14 @@ float fbmNoise3(vec3 p) {
 
 vec2 noiseCurlForce(vec2 pos, float t) {
   // Map UV position + time into 3D noise coordinate space.
+  // u_noiseSpatialScale (formerly const NOISE_SPATIAL_SCALE=4.5) controls noise cell size.
+  // u_noiseTimeScale    (formerly const NOISE_TIME_SCALE=0.07)    controls drift rate.
+  // Both are now CPU uniforms so per-sector turbulence params can vary them.
   // The slight x-axis warp (+ 0.13 * t) breaks the isotropy of the curl
   // field and introduces a slow large-scale drift — analogous to the
   // differential rotation of Jupiter's atmospheric bands.
-  vec3 p = vec3(pos * NOISE_SPATIAL_SCALE + vec2(0.13 * t * NOISE_TIME_SCALE, 0.0),
-                t * NOISE_TIME_SCALE);
+  vec3 p = vec3(pos * u_noiseSpatialScale + vec2(0.13 * t * u_noiseTimeScale, 0.0),
+                t * u_noiseTimeScale);
 
   // Central finite differences for ∂n/∂x and ∂n/∂y in noise space.
   // The offset is applied in noise coordinates (not UV), so it is
@@ -1118,8 +1127,12 @@ in vec2 v_uv;
 uniform sampler2D u_velocity;
 uniform sampler2D u_curl;       // vorticity scalar from previous pass
 uniform vec2      u_texelSize;
-uniform float     u_epsilon;    // confinement strength (Sub-AC 3a: 0.5)
+uniform float     u_epsilon;    // confinement strength (turbulence); sourced from FluidParams.turbulence
 uniform float     u_dt;         // timestep for force integration
+// Velocity magnitude clamp — same cap as advection pass, exposed as uniform so
+// per-sector turbulence ranges can tune the stability ceiling without recompiling.
+// Default = 50.0 (far above realistic equilibrium ≈ 1.76 at 4× speed).
+uniform float     u_velMax;     // velocity magnitude clamp (grid-cells/step)
 
 out vec4 outColor;
 
@@ -1152,13 +1165,14 @@ void main() {
   // Confinement is an explicit Euler step — the most numerically sensitive stage.
   // At max speed (4×) forces are 4× stronger; the guard prevents a single
   // blown-up cell from propagating NaN to all neighbors next frame.
-  // VEL_MAX = 50 grid-cells/step: far above realistic equilibrium (~1.76 at 4×)
+  // u_velMax (default 50.0) is far above realistic equilibrium (~1.76 at 4×)
   // but catches runaway accumulation at extreme dt × ε × |ω| combinations.
+  // Exposed as a uniform so per-sector turbulence ranges can tune this ceiling.
   if (isnan(vel.x) || isnan(vel.y) || isinf(vel.x) || isinf(vel.y)) {
     vel = vec2(0.0);
   } else {
     float vLen = length(vel);
-    if (vLen > 50.0) vel = vel * (50.0 / vLen);
+    if (vLen > u_velMax) vel = vel * (u_velMax / vLen);
   }
 
   outColor = vec4(vel, 0.0, 1.0);
@@ -1272,6 +1286,37 @@ uniform sampler2D u_dye;
 uniform sampler2D u_velocity;   // for velocity shimmer
 uniform int       u_palette;    // 0=Jovian, 1=Magma, 2=CloudAtlas, 3=Aurora, 4=Ember, 5=Abyss, 6=Rainbow
 uniform float     u_time;       // seconds (unused, kept for API compat)
+
+// ── Sub-AC 7b-ii-A: Sector palette uniforms ───────────────────────────────────
+// Up to 5 ordered color stops (dark → light) from the procedural sector palette
+// generator (sectorPalette.ts).  When u_useSectorPalette == 1 the display shader
+// linearly interpolates between these stops instead of using the indexed palette.
+//
+// Upload path: FluidScene Stage 10 calls gl.uniform3fv / gl.uniform1i each frame.
+// Stop data is recomputed lazily on sector change (sectorPaletteUploadedSeedRef).
+uniform vec3 u_sectorPaletteStops[5]; // RGB stops, dark[0] → light[count-1]
+uniform int  u_sectorPaletteStopCount; // number of valid stops: 3, 4, or 5
+uniform int  u_useSectorPalette;       // 1 = use sector palette; 0 = use u_palette index
+
+// ── Sub-AC 2b: UV warp displacement field ────────────────────────────────────
+// Radial Gaussian displacement applied to the dye-texture lookup UV.
+// When u_warp_intensity == 0.0 the displacement is a no-op (default state).
+//
+// Math mirrors WORMHOLE_FRAG in overlayShaders.ts so the visual field seen
+// through the display layer is consistent with the warp-streak overlay above.
+//
+//   delta     = sample_uv - u_warp_origin          // fragment → origin vector
+//   dist      = length(delta)
+//   falloff   = exp(-dist² / (2 · σ²))             // Gaussian bell, σ = u_warp_sigma
+//   magnitude = u_warp_intensity · falloff
+//   disp      = normalize(delta) · magnitude        // radial outward UV offset
+//   warped_uv = fract(sample_uv + disp)             // toroidal edge wrap
+//
+// JS animation path: call setFluidWarpIntensity(v) from the warp controller.
+// Animate from 0 → peak → 0 over the sector-crossing duration (~1.2 s).
+uniform vec2  u_warp_origin;    // focal point in UV [0,1]² (rocket position at warp)
+uniform float u_warp_intensity; // peak displacement magnitude — 0 = disabled
+uniform float u_warp_sigma;     // Gaussian falloff width in UV space (default 0.35)
 
 out vec4 outColor;
 
@@ -1407,22 +1452,74 @@ vec3 palette_rainbow(float t) {
   return val * rgb;
 }
 
+// ── Sub-AC 7b-ii-A: Sector palette interpolation ─────────────────────────────
+// Linearly interpolates between u_sectorPaletteStopCount stops (dark → light).
+//
+// Segmented linear gradient: the [0,1] range is divided into (count-1) equal
+// segments.  For a given t, identify the segment i such that:
+//   t ∈ [ i/segs, (i+1)/segs ]
+// then mix stop[i] → stop[i+1] by the fractional position within that segment.
+//
+// Dynamic indexing of u_sectorPaletteStops[] is legal in GLSL ES 3.00
+// (WebGL2) when the index is a non-const integer expression.
+vec3 palette_sector(float t) {
+  t = clamp(t, 0.0, 1.0);
+  int n = u_sectorPaletteStopCount;
+  if (n <= 1) return u_sectorPaletteStops[0];
+  int segs = n - 1;                              // number of gradient segments
+  float step = 1.0 / float(segs);               // width of each segment in [0,1]
+  int i = clamp(int(t / step), 0, segs - 1);   // which segment t falls in
+  float f = (t - float(i) * step) / step;       // fractional offset within segment
+  return mix(u_sectorPaletteStops[i], u_sectorPaletteStops[i + 1], f);
+}
+
 void main() {
+  // ── Sub-AC 2b: UV warp displacement ─────────────────────────────────────────
+  // Compute a radial Gaussian displacement field centred on u_warp_origin.
+  // When u_warp_intensity == 0 the displaced UV equals v_uv (no-op fast path).
+  //
+  // Edge handling: fract() wraps displaced UVs toroidally so the fluid sim's
+  // own toroidal geometry is preserved — no black borders or stretch artifacts.
+  // The constant WARP_EPSILON guards the normalize() at the origin singularity.
+  const float WARP_EPSILON = 1.0e-5;
+  vec2 warpedUV;
+  if (u_warp_intensity > WARP_EPSILON) {
+    vec2  delta   = v_uv - u_warp_origin;
+    float dist    = length(delta);
+    float sigma2  = u_warp_sigma * u_warp_sigma;
+    float falloff = exp(-(dist * dist) / (2.0 * sigma2));
+    float mag     = u_warp_intensity * falloff;
+    // Normalised radial direction (safe against zero-length at origin).
+    vec2  radDir  = delta / max(dist, WARP_EPSILON);
+    // Radially outward displacement in UV space.
+    vec2  disp    = radDir * mag;
+    // Apply displacement then wrap toroidally — fract keeps UV ∈ [0,1).
+    warpedUV = fract(v_uv + disp);
+  } else {
+    // Fast path: no displacement.
+    warpedUV = v_uv;
+  }
+
   // ── Sample dye luminance ─────────────────────────────────────────────────────
-  vec4 dye = texture(u_dye, v_uv);
+  vec4 dye = texture(u_dye, warpedUV);
   float luma = dot(dye.rgb, vec3(0.299, 0.587, 0.114));
 
   // ── Velocity shimmer ─────────────────────────────────────────────────────────
   // High-speed regions stay slightly lit even with low dye, revealing flow.
-  vec2 vel = texture(u_velocity, v_uv).rg;
+  vec2 vel = texture(u_velocity, warpedUV).rg;
   float speed = length(vel);
   float shimmer = smoothstep(0.0, 0.3, speed) * 0.08;
 
   float t = clamp(luma + shimmer, 0.0, 1.0);
 
   // ── Palette lookup ───────────────────────────────────────────────────────────
+  // Sub-AC 7b-ii-A: sector palette takes priority when u_useSectorPalette == 1.
+  // Falls back to the indexed palette (u_palette) for backwards compat when
+  // u_useSectorPalette == 0 (e.g. pre-sector-grid testing mode).
   vec3 colour;
-  if      (u_palette == 0) colour = palette_jovian(t);
+  if (u_useSectorPalette != 0) {
+    colour = palette_sector(t);
+  } else if (u_palette == 0) colour = palette_jovian(t);
   else if (u_palette == 1) colour = palette_magma(t);
   else if (u_palette == 2) colour = palette_cloud(t);
   else if (u_palette == 3) colour = palette_aurora(t);

@@ -935,6 +935,88 @@ export function getFluidActiveSector(): readonly [number, number] {
   return [_fluidActiveSectorCol, _fluidActiveSectorRow] as const;
 }
 
+// ─── Sub-AC 2b: UV warp displacement field (module-level singleton) ───────────
+//
+// Module-level mutable state for the UV-displacement warp effect applied inside
+// the display fragment shader (Stage 10).  The render loop reads these on every
+// rAF tick — no React re-renders or GPU reallocation required.
+//
+// Animation contract (caller — typically the warp controller in RocketOverlay):
+//   1. Set _fluidWarpOrigin to the rocket's normalised UV position.
+//   2. Animate _fluidWarpIntensity from 0 → peak → 0 over the warp duration
+//      by calling setFluidWarpIntensity() each frame (or via rAF tween).
+//   3. When intensity returns to 0 the fast-path branch in the shader is taken
+//      and there is no per-fragment cost.
+
+/** UV-space focal point of the displacement field — rocket position at warp. */
+let _fluidWarpOriginX: number = 0.5;
+let _fluidWarpOriginY: number = 0.5;
+
+/**
+ * Peak displacement magnitude — 0 = no warp (fast path), > 0 = active warp.
+ * Typical animation envelope: 0 → 0.25 (build) → 0.6 (peak) → 0 (decay).
+ */
+let _fluidWarpIntensity: number = 0.0;
+
+/**
+ * Gaussian falloff width σ in UV space.
+ * Controls the spatial extent of the warp cone:
+ *   0.1 = tight pinhole   0.35 = medium cone (default)   0.7 = wide field
+ */
+let _fluidWarpSigma: number = 0.35;
+
+/**
+ * Set the UV focal point of the displacement warp field.
+ *
+ * Call this before starting a warp animation to lock the focal point to the
+ * rocket's current screen position.  The value persists between frames so it
+ * only needs to be set once per warp event (not every tick).
+ *
+ * @param x  Normalised horizontal position ∈ [0, 1] (left = 0, right = 1).
+ * @param y  Normalised vertical   position ∈ [0, 1] (bottom = 0, top = 1,
+ *           WebGL UV convention — flip if your CSS coord system puts 0 at top).
+ */
+export function setFluidWarpOrigin(x: number, y: number): void {
+  _fluidWarpOriginX = x;
+  _fluidWarpOriginY = y;
+}
+
+/**
+ * Set the displacement magnitude for the UV warp effect.
+ *
+ * Animate this value from 0 → peak → 0 across the sector-crossing duration to
+ * produce the hyperspace tunnel-vision distortion of the fluid display layer.
+ * The display shader takes a zero-cost fast path when intensity ≤ 1e-5.
+ *
+ * @param intensity  Peak displacement magnitude.
+ *                   0.0        = disabled / no visual effect (default).
+ *                   0.1–0.3    = subtle lens distortion.
+ *                   0.4–0.8    = strong hyperspace tunnel effect (recommended).
+ *                   > 1.0      = extreme — may wrap the entire fluid image.
+ */
+export function setFluidWarpIntensity(intensity: number): void {
+  _fluidWarpIntensity = intensity;
+}
+
+/**
+ * Set the Gaussian falloff width σ for the warp field.
+ *
+ * Larger values spread the displacement across a wider area of the screen.
+ * Typically set once per warp session; defaults to 0.35.
+ *
+ * @param sigma  σ in UV space.  0.1 = tight pinhole, 0.35 = medium, 0.7 = wide.
+ */
+export function setFluidWarpSigma(sigma: number): void {
+  _fluidWarpSigma = sigma;
+}
+
+/**
+ * Read-back — current warp intensity (for animation loops that need the value).
+ */
+export function getFluidWarpIntensity(): number {
+  return _fluidWarpIntensity;
+}
+
 // ─── Runtime simulation controller handle ────────────────────────────────────
 
 /**
@@ -969,6 +1051,46 @@ export interface FluidSceneHandle {
    *               Mic input adds on top of this baseline when microphone is active.
    */
   setTurbulence: (value: number) => void;
+
+  // ── Sub-AC 2b: UV warp displacement ──────────────────────────────────────────
+
+  /**
+   * Set the UV focal point of the display-layer warp displacement field.
+   *
+   * Lock this to the rocket's normalised screen position before triggering a
+   * warp.  The warp visually "pulls" the fluid toward this point as the
+   * displacement intensity ramps up.
+   *
+   * @param x  Normalised horizontal position ∈ [0, 1] (0 = left, 1 = right).
+   * @param y  Normalised vertical   position ∈ [0, 1] (0 = bottom, 1 = top —
+   *           WebGL UV origin is bottom-left; flip from CSS if needed).
+   */
+  setWarpOrigin: (x: number, y: number) => void;
+
+  /**
+   * Animate the UV displacement intensity of the warp effect.
+   *
+   * Drive from 0 → peak → 0 over the sector-crossing transition duration to
+   * distort the fluid texture lookup and produce a hyperspace lens effect.
+   * The display shader fast-paths when intensity ≤ 1e-5 (zero GPU cost).
+   *
+   * @param intensity  Displacement magnitude.
+   *                   0.0   = no effect (default / idle state).
+   *                   0.25  = subtle lens distortion.
+   *                   0.5   = strong tunnel effect (recommended peak).
+   *                   > 1.0 = extreme — wraps entire fluid image.
+   */
+  setWarpIntensity: (intensity: number) => void;
+
+  /**
+   * Set the Gaussian falloff width for the warp displacement cone.
+   *
+   * Only needs to be called if you want a tighter or wider cone than the
+   * default (σ = 0.35).  Can be set once per warp event before the animation.
+   *
+   * @param sigma  σ in UV space.  0.1 = pinhole, 0.35 = medium, 0.7 = wide.
+   */
+  setWarpSigma: (sigma: number) => void;
 }
 
 // ─── AC 10: Content placeholder shells ───────────────────────────────────────
@@ -1261,6 +1383,21 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         // Clamp to [0, 1] — noiseMix is a blend weight in the shader.
         // Route through the tween layer (Sub-AC 7c-iii-c).
         startParamTween(turbulenceBaseRef, turbulenceTweenRef, Math.max(0, Math.min(1, value)));
+      },
+
+      // ── Sub-AC 2b: UV warp displacement setters ────────────────────────────
+      // These delegate directly to the module-level singleton variables so the
+      // rAF loop picks up the new values on the very next frame without any
+      // React re-render overhead or tween latency.
+
+      setWarpOrigin(x: number, y: number) {
+        setFluidWarpOrigin(x, y);
+      },
+      setWarpIntensity(intensity: number) {
+        setFluidWarpIntensity(Math.max(0, intensity));
+      },
+      setWarpSigma(sigma: number) {
+        setFluidWarpSigma(Math.max(0.01, sigma));
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2657,6 +2794,24 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
             gl.getUniformLocation(prog, "u_useSectorPalette"),
             1,
           );
+        }
+
+        // ── Sub-AC 2b: UV warp displacement uniforms ──────────────────────────
+        // Upload the displacement field parameters every frame.
+        // When _fluidWarpIntensity == 0.0 the shader takes a fast path (branch
+        // on u_warp_intensity > WARP_EPSILON) so there is zero extra cost at idle.
+        //
+        // u_warp_origin    — focal point in UV [0,1]² (rocket position at warp)
+        // u_warp_intensity — displacement magnitude; 0 = no warp (default)
+        // u_warp_sigma     — Gaussian falloff width; larger = wider warp cone
+        {
+          const warpOriginLoc    = gl.getUniformLocation(prog, "u_warp_origin");
+          const warpIntensityLoc = gl.getUniformLocation(prog, "u_warp_intensity");
+          const warpSigmaLoc     = gl.getUniformLocation(prog, "u_warp_sigma");
+
+          if (warpOriginLoc)    gl.uniform2f(warpOriginLoc,    _fluidWarpOriginX, _fluidWarpOriginY);
+          if (warpIntensityLoc) gl.uniform1f(warpIntensityLoc, _fluidWarpIntensity);
+          if (warpSigmaLoc)     gl.uniform1f(warpSigmaLoc,     _fluidWarpSigma);
         }
 
         drawQuad(prog);
