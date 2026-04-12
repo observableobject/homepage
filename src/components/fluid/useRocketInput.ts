@@ -55,11 +55,19 @@ export interface RocketInputSnapshot {
 }
 
 /** Internal mutable key-state map — never exposed directly. */
-interface KeyState {
+export interface KeyState {
   up: boolean;
   down: boolean;
   left: boolean;
   right: boolean;
+}
+
+/** Joystick input state consumed by computeRocketSnapshot (exported for tests). */
+export interface JoystickState {
+  dx: number;
+  dy: number;
+  magnitude: number;
+  active: boolean;
 }
 
 const ARROW_KEYS = new Set([
@@ -69,9 +77,126 @@ const ARROW_KEYS = new Set([
   "ArrowRight",
 ]);
 
-/** Dead-zone radius for joystick input in normalised units [0,1].
- *  Avoids accidental micro-inputs near the knob centre. */
-const JOY_DEAD = 0.25;
+/**
+ * Dead-zone radius for joystick input in normalised units [0,1].
+ * Avoids accidental micro-inputs near the knob centre.
+ * Exported for unit-testing snapshot computation.
+ */
+export const JOY_DEAD = 0.25;
+
+/**
+ * Angular dead-band for joystick auto-rotate in radians (~4.6°).
+ * When the angular error between the joystick target heading and the current
+ * rocket heading is below this threshold, `rotateDir` is returned as 0 to
+ * prevent oscillation when the rocket is nearly aligned.
+ * Exported for unit-testing.
+ */
+export const ROT_DEADBAND = 0.08;
+
+// ─── Pure snapshot computation ────────────────────────────────────────────────
+
+/**
+ * computeRocketSnapshot — Pure function: derive a RocketInputSnapshot from
+ * keyboard state, joystick state, and the current rocket heading angle.
+ *
+ * Extracted from the hot-path hook so it can be unit-tested without a DOM,
+ * React renderer, or requestAnimationFrame setup.
+ *
+ * Control mapping (360° joystick mode):
+ *   Joystick active + magnitude > JOY_DEAD  → thrust + auto-rotate toward joystick
+ *   Joystick active + magnitude ≤ JOY_DEAD  → center-tap brake gesture
+ *   ArrowUp held                             → thrust (full magnitude 1.0)
+ *   ArrowDown held                           → brake
+ *   ArrowLeft / ArrowRight                   → override rotation direction
+ *
+ * Auto-rotate heading (joystick):
+ *   Target heading  = atan2(joy.dx, -joy.dy)   (screen-space → UV convention)
+ *   Angular error   = target − current (wrapped to [-π, π])
+ *   |error| < ROT_DEADBAND  → rotateDir = 0 (already aligned)
+ *   error > 0               → rotateDir = +1 (rotate CW, clockwise)
+ *   error < 0               → rotateDir = -1 (rotate CCW)
+ *
+ * Analog thrust magnitude:
+ *   Keyboard thrust always returns 1.0.
+ *   Joystick remaps [JOY_DEAD, 1.0] → [0, 1.0] so partial deflections produce
+ *   proportionally less thrust — intuitive mobile feel.
+ *
+ * @param k            Current keyboard state.
+ * @param joy          Current joystick state (from joystickInput store).
+ * @param rocketAngle  Current rocket heading angle in radians (clockwise from +Y).
+ * @returns            RocketInputSnapshot with merged keyboard + joystick input.
+ *
+ * @pure — no side effects, no module-level mutation.
+ */
+export function computeRocketSnapshot(
+  k: KeyState,
+  joy: JoystickState,
+  rocketAngle: number,
+): RocketInputSnapshot {
+  // ── Joystick contribution ──────────────────────────────────────────────
+  //
+  // Displacement vector (joy.dx, joy.dy) is already normalised to [-1,+1]
+  // by VirtualJoystick.computeDelta. joy.magnitude is the Euclidean length
+  // computed once per touch event in setJoystickInput — zero alloc here.
+  //
+  // Control mapping (screen-space dy: positive = knob moved downward):
+  //   Any deflection beyond JOY_DEAD     → thrust in that direction (360° mode)
+  //   magnitude ≤ JOY_DEAD while active  → CENTER TAP → brake flag
+  //     Interpretation: user tapped ring without deflecting — "stop" gesture.
+  //
+  // Analog thrust magnitude:
+  //   Arrow keys always produce thrustMagnitude = 1.0.
+  //   Joystick remaps the useful range [JOY_DEAD, 1] → [0, 1]
+  //   so a barely-deflected push produces proportionally less acceleration.
+  //   This gives intuitive analog control feel on mobile.
+
+  const joyActive = joy.active;
+
+  // Center-tap: joystick touched but knob within dead zone → brake gesture.
+  const isCenterTap = joyActive && joy.magnitude <= JOY_DEAD;
+
+  // Full 360°: any deflection beyond dead zone = thrust in that direction.
+  const joyThrust = joyActive && joy.magnitude > JOY_DEAD;
+  // Brake: center-tap only (no explicit down-push brake for 360° mode).
+  const joyBrake = joyActive && isCenterTap;
+
+  // Auto-rotate toward joystick direction.
+  // joy.dx: +1=right (screen), joy.dy: +1=down (screen).
+  // Rocket angle convention: 0=up (+Y UV), clockwise-positive = atan2(sin, cos).
+  // Screen Y is flipped vs UV Y → target = atan2(joy.dx, -joy.dy).
+  let joyRotate: -1 | 0 | 1 = 0;
+  let joyMagnitude = 0;
+  if (joyThrust) {
+    // Analog magnitude: remap [JOY_DEAD, 1] → [0, 1]
+    joyMagnitude = (joy.magnitude - JOY_DEAD) / (1.0 - JOY_DEAD);
+    if (joyMagnitude > 1) joyMagnitude = 1;
+
+    // Target heading from joystick direction.
+    // atan2(joy.dx, -joy.dy): x-arg=horizontal, y-arg=vertical (flipped for UV).
+    // Result: 0 = up, +π/2 = right, π = down, -π/2 = left — matching rocket convention.
+    const targetAngle = Math.atan2(joy.dx, -joy.dy);
+    // Angular error, reliably wrapped to [-π, π] via trig identity
+    const err = Math.atan2(
+      Math.sin(targetAngle - rocketAngle),
+      Math.cos(targetAngle - rocketAngle),
+    );
+    joyRotate = Math.abs(err) < ROT_DEADBAND ? 0 : err > 0 ? 1 : -1;
+  }
+
+  const thrustActive    = k.up   || joyThrust;
+  const brakeActive     = k.down || joyBrake;
+  // Arrow key → full magnitude; joystick → analog magnitude; neither → 0.
+  const thrustMagnitude = k.up ? 1.0 : joyMagnitude;
+
+  // Keyboard takes priority over joystick for rotation.
+  const rotateDir = (
+    k.left && !k.right ? -1
+    : k.right && !k.left ? 1
+    : joyRotate
+  ) as -1 | 0 | 1;
+
+  return { thrustActive, brakeActive, rotateDir, thrustMagnitude };
+}
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
@@ -104,73 +229,18 @@ export function useRocketInput(): () => RocketInputSnapshot {
   });
 
   const getSnapshot = useCallback((): RocketInputSnapshot => {
-    const k = keysRef.current;
+    // Delegate to pure computation — reads live module-level stores.
+    const result = computeRocketSnapshot(
+      keysRef.current,
+      joystickInput,
+      rocketState.angle,
+    );
+    // Mutate snapshot in-place (zero allocation on hot path).
     const s = snapshotRef.current;
-    const joy = joystickInput;
-
-    // ── Joystick contribution ──────────────────────────────────────────────
-    //
-    // Displacement vector (joy.dx, joy.dy) is already normalised to [-1,+1]
-    // by VirtualJoystick.computeDelta. joy.magnitude is the Euclidean length
-    // computed once per touch event in setJoystickInput — zero alloc here.
-    //
-    // Control mapping (screen-space dy: positive = knob moved downward):
-    //   dy < -JOY_DEAD              → thrust  (knob pushed upward)
-    //   dy > +JOY_DEAD              → brake   (knob pushed downward)
-    //   magnitude ≤ JOY_DEAD, active → CENTER TAP → brake flag
-    //     Interpretation: user tapped ring without deflecting — "stop" gesture.
-    //   |dx| > JOY_DEAD             → rotation (-1 CCW, +1 CW)
-    //
-    // Analog thrust magnitude:
-    //   Arrow keys always produce thrustMagnitude = 1.0.
-    //   Joystick remaps the useful upward travel [JOY_DEAD, 1] → [0, 1]
-    //   so a barely-deflected push produces proportionally less acceleration.
-    //   This gives intuitive analog control feel on mobile.
-
-    const joyActive = joy.active;
-
-    // Center-tap: joystick touched but knob within dead zone → brake gesture.
-    const isCenterTap = joyActive && joy.magnitude <= JOY_DEAD;
-
-    // Full 360°: any deflection beyond dead zone = thrust in that direction.
-    const joyThrust = joyActive && joy.magnitude > JOY_DEAD;
-    // Brake: center-tap only (no explicit down-push brake for 360° mode).
-    const joyBrake = joyActive && isCenterTap;
-
-    // Auto-rotate toward joystick direction.
-    // joy.dx: +1=right (screen), joy.dy: +1=down (screen).
-    // Rocket angle convention: 0=up (+Y UV), clockwise-positive = atan2(sin, cos).
-    // Screen Y is flipped vs UV Y → target = atan2(joy.dx, -joy.dy).
-    let joyRotate: -1 | 0 | 1 = 0;
-    let joyMagnitude = 0;
-    if (joyThrust) {
-      // Analog magnitude: remap [JOY_DEAD, 1] → [0, 1]
-      joyMagnitude = (joy.magnitude - JOY_DEAD) / (1.0 - JOY_DEAD);
-      if (joyMagnitude > 1) joyMagnitude = 1;
-
-      // Target heading from joystick direction
-      const targetAngle = Math.atan2(joy.dx, -joy.dy);
-      // Angular error, reliably wrapped to [-π, π] via trig identity
-      const err = Math.atan2(
-        Math.sin(targetAngle - rocketState.angle),
-        Math.cos(targetAngle - rocketState.angle),
-      );
-      const ROT_DEADBAND = 0.08; // ~4.6° — ignore tiny errors
-      joyRotate = Math.abs(err) < ROT_DEADBAND ? 0 : err > 0 ? 1 : -1;
-    }
-
-    s.thrustActive    = k.up   || joyThrust;
-    s.brakeActive     = k.down || joyBrake;
-    // Arrow key → full magnitude; joystick → analog magnitude; neither → 0.
-    s.thrustMagnitude = k.up ? 1.0 : joyMagnitude;
-
-    // Keyboard takes priority over joystick for rotation.
-    s.rotateDir = (
-      k.left && !k.right ? -1
-      : k.right && !k.left ? 1
-      : joyRotate
-    ) as -1 | 0 | 1;
-
+    s.thrustActive    = result.thrustActive;
+    s.brakeActive     = result.brakeActive;
+    s.thrustMagnitude = result.thrustMagnitude;
+    s.rotateDir       = result.rotateDir;
     return s;
   }, []);
 
