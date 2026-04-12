@@ -62,25 +62,34 @@
 import { ContentSectorKey, CONTENT_SECTORS } from './sectorSeed';
 import { LANDMARK_CONFIG, LandmarkConfigEntry } from './landmarkConfig';
 import { getCurrentSector } from './sectorTransitionStore';
+import {
+  DOCK_THRESHOLD_DESKTOP_UV,
+  DOCK_THRESHOLD_MOBILE_UV,
+} from './proximityConstants';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
 /**
- * Dock-ready proximity threshold in UV space.
+ * Dock-ready proximity threshold in UV space — desktop value.
+ *
+ * Re-exported from `proximityConstants` for backward compatibility.
+ * New code should import directly from `proximityConstants` for clarity.
  *
  * The rocket must be within this Euclidean distance of the landmark centre
- * (UV 0.5, 0.5) to trigger `subscribeDockReady` callbacks.
+ * (UV 0.5, 0.5) to trigger `subscribeDockReady` callbacks on desktop.
+ * Mobile devices use a larger threshold; see `getEffectiveThreshold()`.
  *
  * UV space is [0,1] per axis; 0.15 = 15% of the viewport's full extent.
- * At a 1080-pixel viewport this is ≈ 162 px — generous enough to feel
- * intentional without requiring pixel-perfect aim.
  *
- * Tuning guide:
+ * Tuning guide (desktop):
  *   0.10 — tight (requires deliberate approach)
- *   0.15 — default (comfortable, forgiving on mobile)
- *   0.25 — loose (activates as soon as sector is roughly centred)
+ *   0.15 — default (comfortable, intentional aim)
+ *   0.25 — loose (activates near sector entry)
+ *
+ * @see DOCK_THRESHOLD_MOBILE_UV for mobile
+ * @see getEffectiveThreshold for runtime platform-aware value
  */
-export const DOCK_THRESHOLD_UV = 0.15;
+export const DOCK_THRESHOLD_UV = DOCK_THRESHOLD_DESKTOP_UV;
 
 /**
  * UV position of a landmark within its sector.
@@ -90,6 +99,44 @@ export const DOCK_THRESHOLD_UV = 0.15;
  * off-centre landmark placement only requires updating this value.
  */
 export const LANDMARK_CENTER_UV = 0.5;
+
+// ─── Platform-aware threshold ──────────────────────────────────────────────────
+
+/**
+ * Whether the current session is running on a mobile (touch/coarse-pointer)
+ * device.  Set once on mount via `setMobileMode(isTouchDevice(...))`.
+ *
+ * Defaults to `false` (desktop) so SSR and environments without DOM APIs
+ * always use the conservative desktop threshold.
+ */
+let _isMobile = false;
+
+/**
+ * Update the platform mode flag.
+ *
+ * Call this once from a React component that has access to touch-detection
+ * (e.g. `RocketOverlay` via `useTouchDevice()`).  Changes take effect on the
+ * next `tickProximity` call — no re-render required.
+ *
+ * @param isMobile  `true` on touch/coarse-pointer devices, `false` on desktop.
+ */
+export function setMobileMode(isMobile: boolean): void {
+  _isMobile = isMobile;
+}
+
+/**
+ * Return the effective dock-proximity threshold for the current platform.
+ *
+ * - Desktop: `DOCK_THRESHOLD_DESKTOP_UV` (0.15)
+ * - Mobile:  `DOCK_THRESHOLD_MOBILE_UV`  (0.375, i.e. 2.5× desktop)
+ *
+ * Exposed for unit-testing and HUD display; not typically needed by callers.
+ *
+ * @returns Threshold in UV units ∈ (0, 1].
+ */
+export function getEffectiveThreshold(): number {
+  return _isMobile ? DOCK_THRESHOLD_MOBILE_UV : DOCK_THRESHOLD_DESKTOP_UV;
+}
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -211,7 +258,7 @@ export function tickProximity(rx: number, ry: number): void {
 
     // ── In-sector landmark — compute distance and fire events ──────────────
     const distance  = _uvDistance(rx, ry);
-    const dockReady = distance < DOCK_THRESHOLD_UV;
+    const dockReady = distance < getEffectiveThreshold();
 
     // Per-frame proximity tick (always fires for in-sector landmarks)
     _emitTick({ key, distance, dockReady });
@@ -332,4 +379,5 @@ export function _resetProximityStore(): void {
   for (const key of _prevDockReady.keys()) {
     _prevDockReady.set(key, false);
   }
+  _isMobile = false;
 }

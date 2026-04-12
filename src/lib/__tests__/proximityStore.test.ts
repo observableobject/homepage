@@ -14,11 +14,18 @@ import {
   subscribeDockReady,
   subscribeDockClear,
   getDockReadyKey,
+  setMobileMode,
+  getEffectiveThreshold,
   _resetProximityStore,
   DOCK_THRESHOLD_UV,
   LANDMARK_CENTER_UV,
   type ProximityTickState,
 } from '../proximityStore';
+import {
+  DOCK_THRESHOLD_DESKTOP_UV,
+  DOCK_THRESHOLD_MOBILE_UV,
+  DOCK_THRESHOLD_MOBILE_MULTIPLIER,
+} from '../proximityConstants';
 import type { ContentSectorKey } from '../sectorSeed';
 import { LANDMARK_CONFIG } from '../landmarkConfig';
 
@@ -322,5 +329,125 @@ describe('threshold boundary', () => {
     const justOutside = DOCK_THRESHOLD_UV + 0.001;
     tickProximity(LANDMARK_CENTER_UV + justOutside, LANDMARK_CENTER_UV);
     expect(getDockReadyKey()).toBeNull();
+  });
+});
+
+// ─── proximityConstants — exported values ─────────────────────────────────────
+
+describe('proximityConstants', () => {
+  it('DOCK_THRESHOLD_DESKTOP_UV equals DOCK_THRESHOLD_UV re-export', () => {
+    expect(DOCK_THRESHOLD_DESKTOP_UV).toBe(DOCK_THRESHOLD_UV);
+  });
+
+  it('DOCK_THRESHOLD_MOBILE_UV is DESKTOP × MULTIPLIER', () => {
+    expect(DOCK_THRESHOLD_MOBILE_UV).toBeCloseTo(
+      DOCK_THRESHOLD_DESKTOP_UV * DOCK_THRESHOLD_MOBILE_MULTIPLIER,
+      10,
+    );
+  });
+
+  it('DOCK_THRESHOLD_MOBILE_MULTIPLIER is within 2–3× range', () => {
+    expect(DOCK_THRESHOLD_MOBILE_MULTIPLIER).toBeGreaterThanOrEqual(2);
+    expect(DOCK_THRESHOLD_MOBILE_MULTIPLIER).toBeLessThanOrEqual(3);
+  });
+});
+
+// ─── getEffectiveThreshold — platform-aware value ─────────────────────────────
+
+describe('getEffectiveThreshold', () => {
+  it('returns desktop threshold by default', () => {
+    expect(getEffectiveThreshold()).toBe(DOCK_THRESHOLD_DESKTOP_UV);
+  });
+
+  it('returns mobile threshold after setMobileMode(true)', () => {
+    setMobileMode(true);
+    expect(getEffectiveThreshold()).toBe(DOCK_THRESHOLD_MOBILE_UV);
+  });
+
+  it('returns desktop threshold after setMobileMode(false)', () => {
+    setMobileMode(true);
+    setMobileMode(false);
+    expect(getEffectiveThreshold()).toBe(DOCK_THRESHOLD_DESKTOP_UV);
+  });
+
+  it('mobile threshold is 2–3× the desktop threshold', () => {
+    const ratio = DOCK_THRESHOLD_MOBILE_UV / DOCK_THRESHOLD_DESKTOP_UV;
+    expect(ratio).toBeGreaterThanOrEqual(2);
+    expect(ratio).toBeLessThanOrEqual(3);
+  });
+});
+
+// ─── setMobileMode — platform-aware dock detection ───────────────────────────
+
+describe('setMobileMode', () => {
+  it('_resetProximityStore resets mobile mode to false', () => {
+    setMobileMode(true);
+    _resetProximityStore();
+    expect(getEffectiveThreshold()).toBe(DOCK_THRESHOLD_DESKTOP_UV);
+  });
+
+  it('mobile mode: dock-ready at desktop-threshold offset (would be false on desktop)', () => {
+    setMobileMode(true);
+    goToSector('about');
+
+    // Place rocket at 1.5× desktop threshold — inside mobile radius, outside desktop
+    const offset = DOCK_THRESHOLD_DESKTOP_UV * 1.5;
+    tickProximity(LANDMARK_CENTER_UV + offset, LANDMARK_CENTER_UV);
+    expect(getDockReadyKey()).toBe('about');
+  });
+
+  it('desktop mode: NOT dock-ready at same 1.5× desktop threshold offset', () => {
+    setMobileMode(false);
+    goToSector('about');
+
+    const offset = DOCK_THRESHOLD_DESKTOP_UV * 1.5;
+    tickProximity(LANDMARK_CENTER_UV + offset, LANDMARK_CENTER_UV);
+    expect(getDockReadyKey()).toBeNull();
+  });
+
+  it('mobile mode: dock-ready fires once on threshold entry (same edge semantics)', () => {
+    setMobileMode(true);
+    goToSector('work');
+    const keys: ContentSectorKey[] = [];
+    subscribeDockReady((k) => keys.push(k));
+
+    // Outside mobile threshold
+    tickProximity(0.0, 0.0);
+    expect(keys).toHaveLength(0);
+
+    // Inside mobile threshold (at centre)
+    tickProximity(LANDMARK_CENTER_UV, LANDMARK_CENTER_UV);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toBe('work');
+  });
+
+  it('mobile mode: NOT dock-ready just outside mobile threshold', () => {
+    setMobileMode(true);
+    goToSector('contact');
+
+    const justOutside = DOCK_THRESHOLD_MOBILE_UV + 0.001;
+    tickProximity(LANDMARK_CENTER_UV + justOutside, LANDMARK_CENTER_UV);
+    expect(getDockReadyKey()).toBeNull();
+  });
+
+  it('mobile mode: dock-ready just inside mobile threshold', () => {
+    setMobileMode(true);
+    goToSector('contact');
+
+    const justInside = DOCK_THRESHOLD_MOBILE_UV - 0.001;
+    tickProximity(LANDMARK_CENTER_UV + justInside, LANDMARK_CENTER_UV);
+    expect(getDockReadyKey()).toBe('contact');
+  });
+
+  it('ProximityTickState.dockReady reflects mobile threshold', () => {
+    setMobileMode(true);
+    goToSector('work');
+    const states: ProximityTickState[] = [];
+    subscribeProximity((s) => { if (s.key === 'work') states.push(s); });
+
+    // At 1.5× desktop — inside mobile, outside desktop
+    const offset = DOCK_THRESHOLD_DESKTOP_UV * 1.5;
+    tickProximity(LANDMARK_CENTER_UV + offset, LANDMARK_CENTER_UV);
+    expect(states[0].dockReady).toBe(true);
   });
 });

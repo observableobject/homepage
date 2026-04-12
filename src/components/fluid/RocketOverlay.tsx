@@ -48,7 +48,8 @@ import {
 import { isGameFrozen } from "@/lib/gameLoopStore";
 import { useWarpTransition } from "@/hooks/useWarpTransition";
 import { WarpPhase } from "@/lib/warpPhase";
-import { tickProximity } from "@/lib/proximityStore";
+import { tickProximity, setMobileMode } from "@/lib/proximityStore";
+import { useTouchDevice } from "@/hooks/useTouchDevice";
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -873,6 +874,15 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
 
     rafRef.current = requestAnimationFrame(tick);
   }, []);
+
+  // ── Sub-AC 6c: Platform-aware proximity threshold ─────────────────────
+  // Sync touch-device detection to the proximityStore singleton so mobile
+  // devices get the 2.5× forgiving dock radius.  Runs once on mount and
+  // re-runs if the media query changes (e.g. DevTools device emulation).
+  const isTouch = useTouchDevice();
+  useEffect(() => {
+    setMobileMode(isTouch);
+  }, [isTouch]);
 
   // ── Mount: spawn + start rAF ───────────────────────────────────────────
   useEffect(() => {
