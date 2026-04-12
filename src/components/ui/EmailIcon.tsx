@@ -2,11 +2,11 @@
 
 import { useState, useCallback, useEffect } from "react";
 import {
-  subscribePalette,
-  getPaletteIndex,
-  PALETTE_ACCENTS,
-  type PaletteIndex,
-} from "@/lib/paletteStore";
+  subscribeSectorAccent,
+  getSectorAccent,
+} from "@/lib/sectorAccentStore";
+import type { PaletteColor } from "@/lib/sectorPalette";
+import { useTouchDevice } from "@/hooks/useTouchDevice";
 
 const MAILTO = "mailto:vince@vincentfrascello.com";
 
@@ -23,34 +23,22 @@ const MAILTO = "mailto:vince@vincentfrascello.com";
  * Color transitions mirror the simulation's 2-second palette cross-fade
  * so the icon feels synchronized with the chemistry.
  */
-function useTouchDevice(): boolean {
-  const [isTouch, setIsTouch] = useState(false);
-  useEffect(() => {
-    const mq = window.matchMedia("(hover: none) and (pointer: coarse)");
-    setIsTouch(mq.matches);
-    const handler = (e: MediaQueryListEvent) => setIsTouch(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  return isTouch;
-}
-
 export function EmailIcon() {
   const [isHovered, setIsHovered] = useState(false);
-  const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+  const [accent, setAccent] = useState<PaletteColor>(getSectorAccent);
   const isTouch = useTouchDevice();
 
-  // Subscribe to palette changes from the simulation loop
+  // Subscribe to sector accent changes
   useEffect(() => {
-    const unsub = subscribePalette((idx) => setPaletteIdx(idx));
-    return unsub;
+    return subscribeSectorAccent(({ accent: a }) => setAccent(a));
   }, []);
 
   const handleMouseEnter = useCallback(() => setIsHovered(true), []);
   const handleMouseLeave = useCallback(() => setIsHovered(false), []);
 
-  const accent = PALETTE_ACCENTS[paletteIdx];
-  const { r, g, b } = accent;
+  const r = Math.round(accent.r * 255);
+  const g = Math.round(accent.g * 255);
+  const b = Math.round(accent.b * 255);
 
   // ── Derived style values ────────────────────────────────────────────────────
   // Background: near-black frosted glass, very faint accent tint

@@ -1,12 +1,13 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useTouchDevice } from "@/hooks/useTouchDevice";
 import {
-  subscribePalette,
-  getPaletteIndex,
-  PALETTE_ACCENTS,
-  type PaletteIndex,
-} from "@/lib/paletteStore";
+  subscribeSectorAccent,
+  getSectorAccent,
+  type SectorAccentPayload,
+} from "@/lib/sectorAccentStore";
+import type { PaletteColor } from "@/lib/sectorPalette";
 
 /** Duration (ms) for a long press to be recognized. */
 const LONG_PRESS_MS = 2000;
@@ -18,31 +19,19 @@ interface MobileHUDProps {
   onLongPress?: () => void;
 }
 
-function useTouchDevice(): boolean {
-  const [isTouch, setIsTouch] = useState<boolean>(false);
-  useEffect(() => {
-    const mq = window.matchMedia("(hover: none) and (pointer: coarse)");
-    setIsTouch(mq.matches);
-    const handler = (e: MediaQueryListEvent) => setIsTouch(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  return isTouch;
-}
-
 /**
  * MobileHUD — Touch-device palette control button, top-left.
  * Renders only on touch devices. Mirrors the P keyboard shortcut.
  */
 export function MobileHUD({ onPalette, onLongPress }: MobileHUDProps) {
   const isTouch = useTouchDevice();
-  const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+  const [accent, setAccent] = useState<PaletteColor>(getSectorAccent);
 
   // Long-press tracking
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTriggered = useRef(false);
 
-  useEffect(() => subscribePalette(setPaletteIdx), []);
+  useEffect(() => subscribeSectorAccent(({ accent: a }) => setAccent(a)), []);
 
   useEffect(() => {
     const STYLE_ID = "mobile-hud-styles";
@@ -66,8 +55,9 @@ export function MobileHUD({ onPalette, onLongPress }: MobileHUDProps) {
 
   if (!isTouch) return null;
 
-  const accent = PALETTE_ACCENTS[paletteIdx];
-  const { r, g, b } = accent;
+  const r = Math.round(accent.r * 255);
+  const g = Math.round(accent.g * 255);
+  const b = Math.round(accent.b * 255);
   const accentFull = `rgba(${r}, ${g}, ${b}, 0.85)`;
 
   const handleTouchStart = () => {

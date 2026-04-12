@@ -28,6 +28,7 @@ import {
   getSectorAccent,
 } from "@/lib/sectorAccentStore";
 import type { PaletteColor } from "@/lib/sectorPalette";
+import { useTouchDevice } from "@/hooks/useTouchDevice";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -74,25 +75,6 @@ export const CENTRE_DOT_OPACITY = 0.3;
 export const KNOB_DOT_OPACITY_IDLE = 0.7;
 /** Inner knob dot opacity when a touch is active. */
 export const KNOB_DOT_OPACITY_ACTIVE = 1.0;
-
-// ─── Touch-device detection ───────────────────────────────────────────────────
-//
-// Same approach as MobileHUD: CSS media query (hover:none) + (pointer:coarse).
-// Evaluated in useEffect to avoid SSR hydration mismatch.
-
-function useTouchDevice(): boolean {
-  const [isTouch, setIsTouch] = useState<boolean>(false);
-
-  useEffect(() => {
-    const mq = window.matchMedia("(hover: none) and (pointer: coarse)");
-    setIsTouch(mq.matches);
-    const handler = (e: MediaQueryListEvent) => setIsTouch(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-
-  return isTouch;
-}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 

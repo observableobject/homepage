@@ -8,3 +8,4 @@ export { useRenderLoop } from './useRenderLoop';
 export type { RenderCallback, RenderPriority, RenderLoopHandle } from './useRenderLoop';
 export { useWarpTransition } from './useWarpTransition';
 export type { WarpTransitionState, WarpTransitionHandle, UseWarpTransitionOptions } from './useWarpTransition';
+export { useTouchDevice } from './useTouchDevice';
