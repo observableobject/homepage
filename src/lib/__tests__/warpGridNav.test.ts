@@ -16,6 +16,9 @@
  *   - isWarpActive returns false when IDLE, true during any active phase
  *   - warpTraversalVector: correct direction for axis-aligned and diagonal hops
  *   - warpTraversalVector: shortest-path wraparound normalisation
+ *   - AC8: wraparound traversal vector identical to equivalent normal crossing (normalized + unnormalized coords)
+ *   - AC8: triggerCrossing + getActiveWarpContext pipeline works for unnormalized wraparound coords
+ *   - AC8: warp phase timing advances identically for wraparound vs normal crossing
  */
 
 import {
@@ -28,6 +31,7 @@ import {
   getOriginSector,
   getPendingSector,
   getWarpPhaseProgress,
+  getActiveWarpContext,
   isWarpActive,
   warpTraversalVector,
   __resetForTest,
@@ -507,5 +511,168 @@ describe('warpTraversalVector', () => {
     const v = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 2, toRow: 2 });
     expect(v.dx).toBe(0);
     expect(v.dy).toBe(0);
+  });
+
+  // ── AC 8: Wraparound crossings are visually identical to normal crossings ──
+  //
+  // RocketOverlay sends UNNORMALIZED coordinates when the rocket crosses a grid
+  // edge: e.g. col 4 + dCol +1 = toCol 5 (not yet wrapped to 0).  These tests
+  // verify that warpTraversalVector produces the same shortest-path direction
+  // for the unnormalized form as it does for equivalent normal crossings —
+  // guaranteeing that barrel distortion, chromatic aberration, and iris-open
+  // effects are visually identical regardless of whether the grid edge was crossed.
+
+  it('AC8 — unnormalized right-wrap (toCol=5) gives same vector as normal rightward hop', () => {
+    // RocketOverlay sends triggerCrossing(4, 2, 5, 2) on a right-edge wrap.
+    // This must produce dx=+1, identical to a normal [2,2]→[3,2] crossing.
+    const wrapV   = warpTraversalVector({ fromCol: 4, fromRow: 2, toCol: 5, toRow: 2 });
+    const normalV = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 3, toRow: 2 });
+    expect(wrapV.dx).toBe(normalV.dx);  // both +1
+    expect(wrapV.dy).toBe(normalV.dy);  // both 0
+  });
+
+  it('AC8 — unnormalized left-wrap (toCol=-1) gives same vector as normal leftward hop', () => {
+    // RocketOverlay sends triggerCrossing(0, 2, -1, 2) on a left-edge wrap.
+    // This must produce dx=-1, identical to a normal [3,2]→[2,2] crossing.
+    const wrapV   = warpTraversalVector({ fromCol: 0, fromRow: 2, toCol: -1, toRow: 2 });
+    const normalV = warpTraversalVector({ fromCol: 3, fromRow: 2, toCol: 2, toRow: 2 });
+    expect(wrapV.dx).toBe(normalV.dx);  // both -1
+    expect(wrapV.dy).toBe(normalV.dy);  // both 0
+  });
+
+  it('AC8 — unnormalized top-wrap (toRow=-1) gives same vector as normal upward hop', () => {
+    // RocketOverlay sends triggerCrossing(2, 0, 2, -1) on a top-edge wrap.
+    // (row -1 when flying upward from row 0 — row decrements when going up)
+    const wrapV   = warpTraversalVector({ fromCol: 2, fromRow: 0, toCol: 2, toRow: -1 });
+    const normalV = warpTraversalVector({ fromCol: 2, fromRow: 3, toCol: 2, toRow: 2 });
+    expect(wrapV.dx).toBe(normalV.dx);  // both 0
+    expect(wrapV.dy).toBe(normalV.dy);  // both -1
+  });
+
+  it('AC8 — unnormalized bottom-wrap (toRow=5) gives same vector as normal downward hop', () => {
+    // RocketOverlay sends triggerCrossing(2, 4, 2, 5) on a bottom-edge wrap.
+    const wrapV   = warpTraversalVector({ fromCol: 2, fromRow: 4, toCol: 2, toRow: 5 });
+    const normalV = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 2, toRow: 3 });
+    expect(wrapV.dx).toBe(normalV.dx);  // both 0
+    expect(wrapV.dy).toBe(normalV.dy);  // both +1
+  });
+});
+
+// ── AC 8: Wraparound crossing end-to-end parity ────────────────────────────────
+//
+// Verifies that the full triggerCrossing → subscriber → getActiveWarpContext
+// pipeline behaves identically for wraparound crossings as for normal crossings:
+//   - warpStart fires with the raw (possibly unnormalized) from/to coords
+//   - getActiveWarpContext returns a valid context
+//   - warpTraversalVector on that context produces the correct shortest-path vector
+
+describe('AC8 — wraparound crossing pipeline parity', () => {
+  it('triggerCrossing with unnormalized right-wrap (4→5) fires warpStart', () => {
+    const cb = jest.fn();
+    subscribeWarpStart(cb);
+    // Simulate RocketOverlay crossing from col 4 to col 5 (right-edge wrap)
+    triggerCrossing(4, 2, 5, 2);
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith(4, 2, 5, 2);
+  });
+
+  it('getActiveWarpContext is non-null during unnormalized right-wrap', () => {
+    triggerCrossing(4, 2, 5, 2);
+    const ctx = getActiveWarpContext();
+    expect(ctx).not.toBeNull();
+  });
+
+  it('warpTraversalVector from getActiveWarpContext during right-wrap == normal rightward', () => {
+    // Wraparound: col 4 → col 5 (unnormalized)
+    triggerCrossing(4, 2, 5, 2);
+    const wrapCtx = getActiveWarpContext()!;
+    const wrapV   = warpTraversalVector(wrapCtx);
+
+    __resetForTest();
+
+    // Normal: col 2 → col 3
+    triggerCrossing(2, 2, 3, 2);
+    const normalCtx = getActiveWarpContext()!;
+    const normalV   = warpTraversalVector(normalCtx);
+
+    expect(wrapV.dx).toBe(normalV.dx);  // both +1
+    expect(wrapV.dy).toBe(normalV.dy);  // both 0
+  });
+
+  it('triggerCrossing with unnormalized left-wrap (0→-1) fires warpStart', () => {
+    const cb = jest.fn();
+    subscribeWarpStart(cb);
+    triggerCrossing(0, 2, -1, 2);
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith(0, 2, -1, 2);
+  });
+
+  it('warpTraversalVector from getActiveWarpContext during left-wrap == normal leftward', () => {
+    triggerCrossing(0, 2, -1, 2);
+    const wrapCtx = getActiveWarpContext()!;
+    const wrapV   = warpTraversalVector(wrapCtx);
+
+    __resetForTest();
+
+    triggerCrossing(3, 2, 2, 2);
+    const normalCtx = getActiveWarpContext()!;
+    const normalV   = warpTraversalVector(normalCtx);
+
+    expect(wrapV.dx).toBe(normalV.dx);  // both -1
+    expect(wrapV.dy).toBe(normalV.dy);  // both 0
+  });
+
+  it('warpTraversalVector from getActiveWarpContext during top-wrap == normal upward', () => {
+    // Flying upward from row 0 → row -1 (unnormalized)
+    triggerCrossing(2, 0, 2, -1);
+    const wrapCtx = getActiveWarpContext()!;
+    const wrapV   = warpTraversalVector(wrapCtx);
+
+    __resetForTest();
+
+    triggerCrossing(2, 3, 2, 2);
+    const normalCtx = getActiveWarpContext()!;
+    const normalV   = warpTraversalVector(normalCtx);
+
+    expect(wrapV.dx).toBe(normalV.dx);  // both 0
+    expect(wrapV.dy).toBe(normalV.dy);  // both -1
+  });
+
+  it('warpTraversalVector from getActiveWarpContext during bottom-wrap == normal downward', () => {
+    // Flying downward from row 4 → row 5 (unnormalized)
+    triggerCrossing(2, 4, 2, 5);
+    const wrapCtx = getActiveWarpContext()!;
+    const wrapV   = warpTraversalVector(wrapCtx);
+
+    __resetForTest();
+
+    triggerCrossing(2, 2, 2, 3);
+    const normalCtx = getActiveWarpContext()!;
+    const normalV   = warpTraversalVector(normalCtx);
+
+    expect(wrapV.dx).toBe(normalV.dx);  // both 0
+    expect(wrapV.dy).toBe(normalV.dy);  // both +1
+  });
+
+  it('warp phase advances identically for wraparound vs normal crossing', () => {
+    // Wraparound: verify timing phase state machine works identically
+    const advanceCb = jest.fn();
+    const completeCb = jest.fn();
+    subscribeWarpSectorAdvance(advanceCb);
+    subscribeWarpComplete(completeCb);
+
+    triggerCrossing(4, 2, 5, 2); // right-edge wrap
+
+    expect(advanceCb).not.toHaveBeenCalled();
+    expect(completeCb).not.toHaveBeenCalled();
+
+    const entryMs  = WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY];
+    const tunnelMs = WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL];
+    const exitMs   = WARP_PHASE_DURATIONS_MS[WarpPhase.EXIT];
+    jest.advanceTimersByTime(entryMs + tunnelMs);
+    expect(advanceCb).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(exitMs);
+    expect(completeCb).toHaveBeenCalledTimes(1);
   });
 });
