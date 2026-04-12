@@ -33,11 +33,16 @@ import {
 import { physicsConstants } from "@/lib/physicsStore";
 import { useRocketInput } from "./useRocketInput";
 import {
-  subscribePalette,
-  getPaletteAccent,
-  PALETTE_ACCENTS,
-  type PaletteIndex,
-} from "@/lib/paletteStore";
+  subscribeSectorAccent,
+  getSectorAccent,
+} from "@/lib/sectorAccentStore";
+import {
+  emitSectorEntry,
+  getCurrentSector,
+  subscribeSectorEntry,
+} from "@/lib/sectorTransitionStore";
+import { useWarpTransition } from "@/hooks/useWarpTransition";
+import { WarpPhase } from "@/lib/warpPhase";
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -232,6 +237,49 @@ function flamePath(phase: number): string {
 }
 
 /**
+ * Boosted thruster flame — used during warp ENTRY acceleration phase.
+ *
+ * @param phase  Animation phase [0,1] for flicker.
+ * @param scale  Length multiplier applied to FLAME_LEN (> 1 = longer flame).
+ *               At warpProgress=1 this is 1.6 — a 60% longer burst plume.
+ */
+function flamePathBoosted(phase: number, scale: number): string {
+  const top    = BODY_HALF_LEN + NOZZLE_H;
+  const flicker = 0.75 + 0.25 * Math.sin(phase * Math.PI * 2);
+  const len    = FLAME_LEN * flicker * scale;
+  const spread = (NOZZLE_W + 3) * (0.8 + 0.2 * flicker);
+  return [
+    `M ${-spread} ${top}`,
+    `L 0 ${top + len}`,
+    `L ${spread} ${top}`,
+    `Z`,
+  ].join(" ");
+}
+
+// ─── Sub-AC 2b-i: Warp entry animation constants ──────────────────────────────
+
+/**
+ * Peak rocket scale multiplier at maximum ENTRY progress.
+ *
+ * At entryProgress=1.0, the rocket sprite grows to 1.15× its base size.
+ * This 15% growth conveys acceleration buildup without appearing jarring:
+ *   - Too little (< 0.05): barely perceptible
+ *   - Too much  (> 0.25): comic/cartoony, breaks the lo-fi aesthetic
+ */
+const WARP_SCALE_PEAK = 0.15;
+
+/**
+ * Peak motion blur magnitude in CSS pixels along the rocket's velocity axis.
+ *
+ * Applied as directional feGaussianBlur — the stdDeviation in each axis is
+ * weighted by the normalised velocity component (|vx/|v||, |vy/|v||) so the
+ * blur runs along the flight path rather than equally in x and y.
+ *
+ * 8px gives a visible speed-streak effect without obscuring the rocket silhouette.
+ */
+const WARP_BLUR_PEAK_PX = 8;
+
+/**
  * Cockpit window — small circle near nose.
  */
 function cockpitPath(): string {
@@ -246,8 +294,7 @@ function cockpitPath(): string {
  * override for SSR consistency (avoids hydration mismatch on first render).
  */
 export interface RocketOverlayProps {
-  /** Initial palette index — keeps SSR and client renders consistent. */
-  initialPaletteIndex?: PaletteIndex;
+  // Reserved for future props — sector accent now sourced from sectorAccentStore
 }
 
 /**
@@ -256,31 +303,78 @@ export interface RocketOverlayProps {
  * Lifecycle:
  *  1. Mount: spawnRocketRandom() → sets rocketState.x/y/angle
  *  2. rAF loop: reads rocketState, updates SVG transform via DOM ref
- *  3. Palette subscribe: updates stroke/fill color when P key cycles
- *  4. Unmount: cancel rAF, unsubscribe palette
+ *  3. Sector accent subscribe: updates stroke/fill when sector changes
+ *  4. Unmount: cancel rAF, unsubscribe accent
  *
  * The SVG element is positioned fixed over the full viewport and uses
  * a <g> element with transform="translate(x,y) rotate(deg)" to position
  * the rocket — no React state or reconciliation in the render path.
  */
-export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
+export function RocketOverlay(_props: RocketOverlayProps = {}) {
   const svgRef       = useRef<SVGSVGElement>(null);
   const groupRef     = useRef<SVGGElement>(null);
   const flameRef     = useRef<SVGPathElement>(null);
-  const strokeRef    = useRef<string>(PALETTE_ACCENTS[initialPaletteIndex].color);
+  const strokeRef    = useRef<string>(getSectorAccent().hex);
   const rafRef       = useRef<number>(0);
   const flamePhase   = useRef<number>(0);
   const mountedRef   = useRef<boolean>(false);
   /** Timestamp of the previous rAF call (ms) — used to compute dt. */
   const prevTimeRef  = useRef<number>(-1);
 
+  // ── Sub-AC 2b-i: Warp entry animation refs ────────────────────────────────
+  /** feGaussianBlur element — stdDeviation mutated each rAF tick during ENTRY. */
+  const blurRef      = useRef<SVGFEGaussianBlurElement>(null);
+
+  /**
+   * Warp phase and eased progress refs — synced from useWarpTransition state
+   * each render so the rAF tick can read them without stale-closure issues.
+   *
+   * Using refs (not state) here keeps the rAF hot path free of setState calls:
+   * the visual update is pure DOM mutation, not React reconciliation.
+   */
+  const warpPhaseRef    = useRef<WarpPhase>(WarpPhase.IDLE);
+  const warpProgressRef = useRef<number>(0);
+
+  /** Stable reference to warp.start() — always points to the current callback. */
+  const warpStartRef = useRef<() => void>(() => {});
+
+  // Warp transition hook — drives phase sequencing via its own rAF loop.
+  // Phase + easedProgress are synced to refs (see useEffect below) so the
+  // rAF callback can read them without triggering extra re-renders.
+  const warp = useWarpTransition();
+
   // Input surface — stable getSnapshot reference across renders
   const getSnapshot  = useRocketInput();
 
-  // ── Palette color sync ─────────────────────────────────────────────────
+  // ── Sub-AC 2b-i: Sync warp state into refs every render ──────────────────
+  // useWarpTransition fires setState per rAF tick during an active warp,
+  // causing re-renders.  We sink the reactive values into refs here so the
+  // rAF hot path can read them without stale-closure issues — no extra
+  // setState or reconciliation triggered from the rAF callback itself.
   useEffect(() => {
-    const unsub = subscribePalette((idx) => {
-      strokeRef.current = PALETTE_ACCENTS[idx].color;
+    warpPhaseRef.current    = warp.phase;
+    warpProgressRef.current = warp.easedProgress;
+    warpStartRef.current    = warp.start;
+  });
+
+  // ── Sub-AC 2b-i: Sector crossing → trigger warp entry sequence ────────────
+  // Subscribe to sector-entry events (emitted by this component's rAF tick
+  // when the toroidal wrap fires).  The callback starts the warp hook's
+  // ENTRY → TUNNEL → EXIT sequence, which drives warpPhaseRef/warpProgressRef.
+  //
+  // warpStartRef is always current — safe to call from a stable callback
+  // (empty dependency array is intentional).
+  useEffect(() => {
+    const unsub = subscribeSectorEntry(() => {
+      warpStartRef.current();
+    });
+    return unsub;
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Sector palette color sync ──────────────────────────────────────────
+  useEffect(() => {
+    const unsub = subscribeSectorAccent(({ accent }) => {
+      strokeRef.current = accent.hex;
       // Propagate new color to SVG elements directly — no setState needed
       const svg = svgRef.current;
       if (!svg) return;
@@ -288,19 +382,14 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
         (el as SVGElement).setAttribute("stroke", strokeRef.current);
       });
       svg.querySelectorAll("[data-rocket-fill]").forEach((el) => {
-        const accent = getPaletteAccent();
-        (el as SVGElement).setAttribute(
-          "fill",
-          accent.colorAlpha(0.06)
-        );
+        (el as SVGElement).setAttribute("fill", accent.rgba(0.06));
       });
       svg.querySelectorAll("[data-flame-stroke]").forEach((el) => {
         (el as SVGElement).setAttribute("stroke", strokeRef.current);
       });
-      // Update flame fill to new palette's translucent accent (0.35 opacity)
+      // Update flame fill to new sector palette's translucent accent (0.35 opacity)
       svg.querySelectorAll("[data-flame-fill]").forEach((el) => {
-        const a = getPaletteAccent();
-        (el as SVGElement).setAttribute("fill", a.colorAlpha(0.35));
+        (el as SVGElement).setAttribute("fill", accent.rgba(0.35));
       });
     });
     return unsub;
@@ -519,6 +608,34 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     rocketState.x += rocketState.vx * dt;
     rocketState.y += rocketState.vy * dt;
 
+    // ── Sub-AC 7c-iii-b: Sector-boundary crossing detection ──────────────
+    // Before the toroidal wrap, check if the new position has crossed a grid
+    // boundary.  If so, compute the new sector [col, row] and emit a
+    // sector-entry event so FluidScene can update viscosity / turbulence.
+    //
+    // UV convention: x ∈ [0,1] left→right, y ∈ [0,1] bottom→top.
+    // Grid row convention: row 0 = top of grid (screen-space).
+    //
+    //   | Exit direction | Enters   | col/row delta |
+    //   |----------------|----------|---------------|
+    //   | right  (x ≥ 1) | x = 0    | col + 1       |
+    //   | left   (x < 0) | x = 1    | col − 1       |
+    //   | top    (y ≥ 1) | y = 0    | row − 1       |
+    //   | bottom (y < 0) | y = 1    | row + 1       |
+    {
+      const [curCol, curRow] = getCurrentSector();
+      let dCol = 0;
+      let dRow = 0;
+      if (rocketState.x >= 1)      dCol = +1;
+      else if (rocketState.x < 0)  dCol = -1;
+      if (rocketState.y >= 1)      dRow = -1;
+      else if (rocketState.y < 0)  dRow = +1;
+
+      if (dCol !== 0 || dRow !== 0) {
+        emitSectorEntry(curCol + dCol, curRow + dRow);
+      }
+    }
+
     // Toroidal boundary wrap — screensaver style, no hard walls
     rocketState.x = ((rocketState.x % 1) + 1) % 1;
     rocketState.y = ((rocketState.y % 1) + 1) % 1;
@@ -533,17 +650,70 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     // SVG rotation: rocketState.angle is radians from +Y clockwise
     const deg = (rocketState.angle * 180) / Math.PI;
 
+    // ── Sub-AC 2b-i: Warp ENTRY acceleration effects ─────────────────────
+    // Read warp phase and eased progress (0→1) from refs — no React state read.
+    const warpPhase    = warpPhaseRef.current;
+    const warpProgress = warpProgressRef.current;
+    const isEntry      = warpPhase === WarpPhase.ENTRY;
+
+    // Scale growth — rocket sprite swells 0–15% during ENTRY to convey
+    // acceleration buildup before the hyperspace tunnel kicks in.
+    const warpScale = isEntry ? 1 + warpProgress * WARP_SCALE_PEAK : 1;
+
     group.setAttribute(
       "transform",
-      `translate(${px.toFixed(1)}, ${py.toFixed(1)}) rotate(${deg.toFixed(2)})`
+      `translate(${px.toFixed(1)}, ${py.toFixed(1)}) rotate(${deg.toFixed(2)}) scale(${warpScale.toFixed(3)})`
     );
 
-    // Flame animation
+    // ── Directional motion blur (feGaussianBlur) ──────────────────────────
+    // During ENTRY, apply a velocity-weighted directional blur so the rocket
+    // appears to streak along its flight path.
+    //
+    // Approach:
+    //   1. Normalize the screen-space velocity vector (vx, -vy after Y flip).
+    //   2. Weight the peak blur magnitude by each axis component (|nx|, |ny|).
+    //   3. Scale by warpProgress so the blur ramps from 0 → WARP_BLUR_PEAK_PX.
+    //
+    // stdDeviation="sdX sdY" blurs independently on each axis — this is an
+    // axis-aligned approximation of directional motion blur, but reads as
+    // intentionally directional when the velocity vector is not 45°.
+    const blur = blurRef.current;
+    if (blur) {
+      if (isEntry && warpProgress > 0.02) {
+        const svx  = rocketState.vx;
+        const svy  = -rocketState.vy; // Y-flip: UV ↑ → screen ↓
+        const vMag = Math.sqrt(svx * svx + svy * svy) || 0.001;
+        const nx   = svx / vMag;
+        const ny   = svy / vMag;
+        const blurAmt = warpProgress * WARP_BLUR_PEAK_PX;
+        const sdX = (Math.abs(nx) * blurAmt).toFixed(2);
+        const sdY = (Math.abs(ny) * blurAmt).toFixed(2);
+        blur.setAttribute("stdDeviation", `${sdX} ${sdY}`);
+        // Apply filter to group only while active — avoids no-op filter cost
+        groupRef.current?.setAttribute("filter", "url(#rocket-warp-blur)");
+      } else {
+        // Reset — remove filter so the GPU skips the compositing step entirely
+        blur.setAttribute("stdDeviation", "0 0");
+        groupRef.current?.removeAttribute("filter");
+      }
+    }
+
+    // ── Flame animation (with warp ENTRY boost) ───────────────────────────
+    // During ENTRY, always show a boosted flame (even if thrust key is not held)
+    // to convey the sense of surging acceleration.
+    // Flame length scales from 1× → 1.6× (60% longer at peak entry progress).
+    // Opacity: normal thrusting = 0.85; ENTRY boost = 0.6 → 1.0.
     const flame = flameRef.current;
     if (flame) {
-      if (rocketState.thrusting) {
-        flamePhase.current = (flamePhase.current + 0.08) % 1;
-        flame.setAttribute("d", flamePath(flamePhase.current));
+      flamePhase.current = (flamePhase.current + 0.08) % 1;
+      if (isEntry) {
+        // Warp acceleration burst — always visible, grows with progress
+        const flameScale   = 1 + warpProgress * 0.6;
+        const flameOpacity = (0.6 + warpProgress * 0.4).toFixed(2);
+        flame.setAttribute("d",       flamePathBoosted(flamePhase.current, flameScale));
+        flame.setAttribute("opacity", flameOpacity);
+      } else if (rocketState.thrusting) {
+        flame.setAttribute("d",       flamePath(flamePhase.current));
         flame.setAttribute("opacity", "0.85");
       } else {
         flame.setAttribute("opacity", "0");
@@ -560,9 +730,8 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
     // Randomise spawn position (AC 1 core requirement)
     spawnRocketRandom();
 
-    // Sync initial palette color to SVG elements
-    const accent = getPaletteAccent();
-    strokeRef.current = accent.color;
+    // Sync initial sector accent color to SVG elements
+    strokeRef.current = getSectorAccent().hex;
 
     // Kick off render loop
     rafRef.current = requestAnimationFrame(tick);
@@ -574,10 +743,12 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
   }, [tick]);
 
   // ── Derived initial values (SSR-safe) ─────────────────────────────────
-  const accent = PALETTE_ACCENTS[initialPaletteIndex];
-  const color  = accent.color;
-  const fill   = accent.colorAlpha(0.06);
-  const flameFill = accent.colorAlpha(0.35);
+  // Use a static fallback for SSR (Jovian warm cream); sector accent applied
+  // on mount via the subscribeSectorAccent useEffect above.
+  const color     = strokeRef.current;
+  const initAccent = getSectorAccent();
+  const fill      = initAccent.rgba(0.06);
+  const flameFill = initAccent.rgba(0.35);
 
   return (
     <svg
@@ -594,9 +765,37 @@ export function RocketOverlay({ initialPaletteIndex = 0 }: RocketOverlayProps) {
       aria-hidden="true"
     >
       {/*
+        Sub-AC 2b-i: SVG filter for warp-entry directional motion blur.
+        filterUnits="objectBoundingBox" (default) so x/y/width/height are
+        relative to the rocket sprite's bounding box — generous overflow
+        ensures blur doesn't clip at the edges.
+        primitiveUnits="userSpaceOnUse" (default) so feGaussianBlur's
+        stdDeviation values are in CSS pixels, matching our WARP_BLUR_PEAK_PX
+        constant directly.
+        The filter is activated/deactivated dynamically via the group's
+        `filter` attribute (set/removed in the rAF tick above).
+      */}
+      <defs>
+        <filter
+          id="rocket-warp-blur"
+          x="-60%"
+          y="-60%"
+          width="220%"
+          height="220%"
+        >
+          <feGaussianBlur
+            ref={blurRef}
+            in="SourceGraphic"
+            stdDeviation="0 0"
+          />
+        </filter>
+      </defs>
+
+      {/*
         Single <g> element — transform updated each rAF frame via DOM ref.
         All paths are in local "rocket space" (pointing up, centroid at origin).
         The transform translates to CSS-pixel position and rotates by heading.
+        The `filter` attribute is added/removed dynamically during warp ENTRY.
       */}
       <g ref={groupRef} transform="translate(-9999, -9999)">
 
