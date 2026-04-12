@@ -2,11 +2,10 @@
 
 import { useEffect, useState, useRef } from "react";
 import {
-  subscribePalette,
-  getPaletteIndex,
-  PALETTE_ACCENTS,
-  type PaletteIndex,
-} from "@/lib/paletteStore";
+  subscribeSectorAccent,
+  getSectorAccent,
+} from "@/lib/sectorAccentStore";
+import type { PaletteColor } from "@/lib/sectorPalette";
 import type { MicState } from "@/hooks/useMicrophone";
 
 interface MicIndicatorProps {
@@ -31,14 +30,13 @@ interface MicIndicatorProps {
  * Accessibility: role="button", aria-label, keyboard-activatable.
  */
 export function MicIndicator({ micState, onToggle }: MicIndicatorProps) {
-  const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+  const [accent, setAccent] = useState<PaletteColor>(getSectorAccent);
   const animatingOutRef = useRef(false);
   const [renderActive, setRenderActive] = useState(false);
 
-  // Subscribe to palette changes so the indicator stays in sync with the sim
+  // Subscribe to sector accent changes so the indicator stays in sync
   useEffect(() => {
-    const unsub = subscribePalette((idx) => setPaletteIdx(idx));
-    return unsub;
+    return subscribeSectorAccent(({ accent: a }) => setAccent(a));
   }, []);
 
   // Track whether we should show the active pulse animation
@@ -101,8 +99,9 @@ export function MicIndicator({ micState, onToggle }: MicIndicatorProps) {
   const isDenied = micState === "denied";
   const isRequesting = micState === "requesting";
 
-  const accent = PALETTE_ACCENTS[paletteIdx];
-  const { r, g, b } = accent;
+  const r = Math.round(accent.r * 255);
+  const g = Math.round(accent.g * 255);
+  const b = Math.round(accent.b * 255);
 
   // Color: palette accent when active/requesting, muted gray otherwise
   const dotColor = isActive

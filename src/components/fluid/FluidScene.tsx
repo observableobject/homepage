@@ -113,6 +113,11 @@ import {
   type PostProcessCompositeProgram,
   type PostProcessQuad,
 } from "./postProcess";
+import {
+  buildDissolveProgram,
+  type DissolveProgramHandle,
+} from "./overlayShaders";
+import { subscribeDockReady } from "@/lib/proximityStore";
 
 // ─── WebGL utilities ──────────────────────────────────────────────────────────
 
@@ -192,6 +197,14 @@ function createQuad(
 }
 
 // ─── Simulation constants ──────────────────────────────────────────────────────
+
+/**
+ * Duration of the dissolve overlay animation (dock/undock).
+ * Matches the DockOverlay CSS opacity transition (650 ms) so both layers
+ * complete simultaneously — the WebGL wave front and the CSS veil arrive
+ * at their final states in lockstep.
+ */
+const DISSOLVE_DURATION_MS = 650;
 
 /** Detect mobile once at module load for iteration count tuning. */
 const IS_MOBILE_DEVICE =
@@ -1252,6 +1265,43 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   // 'undocking'→ overlay fading out, rocket re-enters scene
   const [dockPhase, setDockPhase] = useState<DockPhase>("idle");
 
+  // ── Sub-AC 2a-ii: Dissolve shader state ─────────────────────────────────────
+  //
+  // The dissolve overlay renders a radial wave-front on the OverlayGLCanvas that
+  // expands outward from the rocket's dock position during docking, and collapses
+  // back during undocking.  Progress is driven by wall-clock ramps so the effect
+  // stays locked to the DockOverlay CSS opacity transition (DISSOLVE_DURATION_MS).
+  //
+  // Resources live in refs (not state) so the rAF loop can read/write them
+  // without triggering React re-renders on every frame.
+
+  /** Compiled dissolve shader program for the dock/undock transition. */
+  const dissolveProgramRef  = useRef<DissolveProgramHandle | null>(null);
+  /** Fullscreen quad VBO used by the dissolve pass (clip-space [-1,1]² strip). */
+  const dissolveQuadVboRef  = useRef<WebGLBuffer | null>(null);
+  /** Overlay GL context reference, stored for cleanup on unmount. */
+  const overlayGLCtxRef     = useRef<WebGL2RenderingContext | WebGLRenderingContext | null>(null);
+  /** Current dissolve progress ∈ [0,1] — 0 = clear, 1 = full-screen. */
+  const dissolveProgressRef = useRef<number>(0);
+  /** Rocket UV position captured at dock-trigger time — wave-front origin. */
+  const dissolveOriginRef   = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  /**
+   * Active animation ramp — null when idle.
+   * The rAF loop advances this each tick and clears it when t ≥ 1.
+   */
+  const dissolveAnimRef     = useRef<{
+    startTime:      number;
+    startProgress:  number;
+    targetProgress: number;
+    durationMs:     number;
+  } | null>(null);
+  /**
+   * Stable ref mirror of dockPhase — used inside callbacks that would otherwise
+   * capture a stale closure over the React state value.
+   */
+  const dockPhaseRef = useRef<DockPhase>("idle");
+  dockPhaseRef.current = dockPhase;
+
   const stateRef = useRef<SimState | null>(null);
   const rafRef = useRef<number>(0);
   const timeRef = useRef<number>(0);
@@ -1705,6 +1755,66 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   // a stable ref; all other deps are module-level singletons.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ── Sub-AC 2a-ii: Proximity dock trigger → docking phase ───────────────────
+  //
+  // subscribeDockReady fires exactly once each time the rocket enters the dock
+  // threshold of a content-sector landmark (edge transition, not every tick).
+  // On that event we:
+  //   1. Capture the rocket's current UV position as the dissolve wave origin.
+  //   2. Advance the dock phase state machine from 'idle' to 'docking'.
+  //
+  // The dockPhaseRef guard prevents re-triggering if the rocket lingers in the
+  // threshold zone while docking is already in progress.
+  useEffect(() => {
+    const unsub = subscribeDockReady(() => {
+      // Only trigger from idle — ignore re-fires while already docking/docked.
+      if (dockPhaseRef.current !== "idle") return;
+      // Lock the wave-front origin to the rocket's UV position at this instant.
+      dissolveOriginRef.current = { x: rocketState.x, y: rocketState.y };
+      setDockPhase("docking");
+    });
+    return unsub;
+  // rocketState is a module-level singleton; dockPhaseRef is a stable ref.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── Sub-AC 2a-ii: Drive dissolve animation from dock phase ─────────────────
+  //
+  // Maps dock phase transitions to ramp targets for the dissolve progress ref:
+  //
+  //   idle      → snap to 0   (no overlay)
+  //   docking   → ramp 0→1   (wave expands from dock origin to full screen)
+  //   docked    → snap to 1   (wave fully covers screen, content view is open)
+  //   undocking → ramp 1→0   (wave collapses back to dock origin)
+  //
+  // Animation timing matches DISSOLVE_DURATION_MS so the WebGL wave and the
+  // CSS opacity veil (DockOverlay) complete simultaneously.
+  useEffect(() => {
+    if (dockPhase === "docking") {
+      dissolveAnimRef.current = {
+        startTime:      performance.now(),
+        startProgress:  dissolveProgressRef.current,
+        targetProgress: 1.0,
+        durationMs:     DISSOLVE_DURATION_MS,
+      };
+    } else if (dockPhase === "undocking") {
+      dissolveAnimRef.current = {
+        startTime:      performance.now(),
+        startProgress:  dissolveProgressRef.current,
+        targetProgress: 0.0,
+        durationMs:     DISSOLVE_DURATION_MS,
+      };
+    } else if (dockPhase === "docked") {
+      // CSS opacity has finished — snap dissolve to 1 so the two layers agree.
+      dissolveProgressRef.current = 1.0;
+      dissolveAnimRef.current     = null;
+    } else {
+      // idle — snap dissolve to 0; no wave visible.
+      dissolveProgressRef.current = 0.0;
+      dissolveAnimRef.current     = null;
+    }
+  }, [dockPhase]);
 
   const pointerRef = useRef({
     active: false,
@@ -3294,10 +3404,144 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         }
       }
 
+      // ── Sub-AC 2a-ii: Dissolve overlay pass ──────────────────────────────────
+      //
+      // Renders the radial dissolve wave-front on the OverlayGLCanvas (z-28),
+      // directly below the DockOverlay CSS veil (z-50).  Both layers animate
+      // in lockstep over DISSOLVE_DURATION_MS.
+      //
+      // Lifecycle:
+      //   docking   → progress ramps 0→1 (wave expands from dock origin)
+      //   docked    → progress held at 1 (canvas fully covered; veil takes over)
+      //   undocking → progress ramps 1→0 (wave collapses back to dock origin)
+      //   idle      → progress 0 (canvas cleared; no rasterisation cost)
+      {
+        const overlayHandle = overlayGLRef.current;
+        const dissolveProg  = dissolveProgramRef.current;
+        const dissolveVbo   = dissolveQuadVboRef.current;
+
+        if (overlayHandle?.gl && dissolveProg && dissolveVbo) {
+          const ogl = overlayHandle.gl;
+          const ow  = overlayHandle.width;
+          const oh  = overlayHandle.height;
+
+          // ── Advance animation ramp ──────────────────────────────────────────
+          // Use wall-clock ms (performance.now) so the ramp rate is independent
+          // of rAF scheduling jitter.  Linear interpolation matches the CSS
+          // cubic-bezier closely enough for the current spec (v1).
+          const anim = dissolveAnimRef.current;
+          if (anim) {
+            const elapsed = performance.now() - anim.startTime;
+            const rawT    = Math.min(1.0, elapsed / anim.durationMs);
+            dissolveProgressRef.current =
+              anim.startProgress +
+              (anim.targetProgress - anim.startProgress) * rawT;
+            if (rawT >= 1.0) dissolveAnimRef.current = null;
+          }
+
+          const progress = dissolveProgressRef.current;
+
+          // ── Clear overlay ───────────────────────────────────────────────────
+          // Always clear before each draw so alpha blending accumulates cleanly.
+          if (ow > 0 && oh > 0) {
+            ogl.viewport(0, 0, ow, oh);
+            ogl.clear(ogl.COLOR_BUFFER_BIT);
+          }
+
+          // ── Draw dissolve wave-front ────────────────────────────────────────
+          // Only rasterise when there is something to show (progress above the
+          // threshold cuts ~650 wasted GPU shader invocations per frame at idle).
+          if (progress > 0.001 && ow > 0 && oh > 0) {
+            ogl.useProgram(dissolveProg.program);
+
+            // Bind fullscreen quad VBO and set the a_position attribute.
+            ogl.bindBuffer(ogl.ARRAY_BUFFER, dissolveVbo);
+            const posLoc = dissolveProg.attribs.a_position;
+            ogl.enableVertexAttribArray(posLoc);
+            ogl.vertexAttribPointer(posLoc, 2, ogl.FLOAT, false, 0, 0);
+
+            // ── Upload uniforms ───────────────────────────────────────────────
+            const { u_time, u_resolution, u_dissolve, u_dock_origin } =
+              dissolveProg.uniforms;
+
+            // Elapsed seconds — shader uses this for shimmer animation.
+            if (u_time !== null)
+              ogl.uniform1f(u_time, t);
+
+            // Physical pixel dimensions — shader uses these to normalise coords.
+            if (u_resolution !== null)
+              ogl.uniform2f(u_resolution, ow, oh);
+
+            // Dissolve progress ∈ [0,1] — controls wave-front radius.
+            if (u_dissolve !== null)
+              ogl.uniform1f(u_dissolve, progress);
+
+            // Wave-front origin in UV [0,1]² (bottom-left origin convention).
+            // rocketState.x/y are already in this space — pass through directly.
+            if (u_dock_origin !== null) {
+              ogl.uniform2f(
+                u_dock_origin,
+                dissolveOriginRef.current.x,
+                dissolveOriginRef.current.y
+              );
+            }
+
+            ogl.drawArrays(ogl.TRIANGLE_STRIP, 0, 4);
+
+            // Restore attribute state (important for WebGL1 shared global state).
+            ogl.disableVertexAttribArray(posLoc);
+            ogl.bindBuffer(ogl.ARRAY_BUFFER, null);
+            ogl.useProgram(null);
+          }
+        }
+      }
+
       rafRef.current = requestAnimationFrame(renderFrame);
     },
     []
   );
+
+  // ─── Sub-AC 2a-ii: OverlayGLCanvas ready — build dissolve program ────────────
+
+  /**
+   * Called once by OverlayGLCanvas when its WebGL context is acquired.
+   *
+   * Builds the dissolve shader program (WebGL2 or WebGL1 fallback) and
+   * allocates the fullscreen quad VBO used by every dissolve draw call.
+   * Both resources are retained in refs for use inside the rAF loop; the
+   * GL context is also cached in overlayGLCtxRef for unmount cleanup.
+   */
+  const handleOverlayGLReady = useCallback((handle: OverlayGLCanvasHandle) => {
+    const { gl, isWebGL2 } = handle;
+    if (!gl) return;
+
+    // Retain GL context reference for unmount cleanup.
+    overlayGLCtxRef.current = gl;
+
+    // Compile dissolve shader (WebGL2 GLSL 300 es or WebGL1 GLSL 100 fallback).
+    const prog = buildDissolveProgram(gl, isWebGL2);
+    if (!prog) {
+      console.warn(
+        "[FluidSim] Dissolve shader compile failed — " +
+        "dock/undock radial wave effect disabled."
+      );
+      return;
+    }
+    dissolveProgramRef.current = prog;
+
+    // Build fullscreen quad VBO.
+    // Clip-space positions for a TRIANGLE_STRIP covering [-1,1]²:
+    //   BL(-1,-1), BR(1,-1), TL(-1,1), TR(1,1)
+    const quadData = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+    const vbo = gl.createBuffer();
+    if (vbo) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, quadData, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      dissolveQuadVboRef.current = vbo;
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ─── Initialise on canvas ready ───────────────────────────────────────────
 
@@ -3830,6 +4074,22 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       ppBlurProgRef.current     = null;
       ppChromaProgRef.current   = null;
       ppQuadRef.current         = null;
+
+      // ── Sub-AC 2a-ii: Dissolve overlay GPU resource cleanup ───────────────
+      // The overlay GL context is owned by OverlayGLCanvas — we only hold
+      // a reference to the context for cleanup purposes.  Delete the
+      // program and VBO we created; the context itself is destroyed by the
+      // OverlayGLCanvas unmount effect.
+      const ogl = overlayGLCtxRef.current;
+      if (ogl) {
+        if (dissolveProgramRef.current)
+          ogl.deleteProgram(dissolveProgramRef.current.program);
+        if (dissolveQuadVboRef.current)
+          ogl.deleteBuffer(dissolveQuadVboRef.current);
+      }
+      dissolveProgramRef.current  = null;
+      dissolveQuadVboRef.current  = null;
+      overlayGLCtxRef.current     = null;
     };
   }, []);
 
@@ -3900,12 +4160,19 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         blockInput:false — pass-through, fluid sim receives all pointer events.
         No visual content rendered yet — overlay scaffolding only.
       */}
+      {/*
+        Sub-AC 2a-ii: onReady wires the dissolve shader — builds the
+        DissolveProgramHandle and fullscreen quad VBO once the WebGL context
+        is ready, so the rAF loop can render the radial wave-front on every
+        dock/undock frame without re-compiling shaders on the hot path.
+      */}
       <OverlayGLCanvas
         ref={overlayGLRef}
         alpha={true}
         antialias={true}
         preserveDrawingBuffer={false}
         blockInput={false}
+        onReady={handleOverlayGLReady}
       />
       {/*
         Sub-AC 2b-ii: Viewport-level barrel distortion + chromatic aberration

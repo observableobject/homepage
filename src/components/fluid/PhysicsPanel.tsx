@@ -23,11 +23,10 @@ import {
   type PhysicsConstants,
 } from "@/lib/physicsStore";
 import {
-  subscribePalette,
-  getPaletteIndex,
-  PALETTE_ACCENTS,
-  type PaletteIndex,
-} from "@/lib/paletteStore";
+  subscribeSectorAccent,
+  getSectorAccent,
+} from "@/lib/sectorAccentStore";
+import type { PaletteColor } from "@/lib/sectorPalette";
 
 // ─── Slider definitions ───────────────────────────────────────────────────────
 
@@ -54,11 +53,11 @@ export function PhysicsPanel() {
   const [constants, setConstants] = useState<PhysicsConstants>({
     ...physicsConstants,
   });
-  const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+  const [accent, setAccent] = useState<PaletteColor>(getSectorAccent);
 
   useEffect(() => subscribePhysicsPanel(setOpen), []);
   useEffect(() => subscribePhysics(setConstants), []);
-  useEffect(() => subscribePalette(setPaletteIdx), []);
+  useEffect(() => subscribeSectorAccent(({ accent: a }) => setAccent(a)), []);
 
   // Inject slider thumb accent styles once
   useEffect(() => {
@@ -97,8 +96,9 @@ export function PhysicsPanel() {
 
   if (!open) return null;
 
-  const accent = PALETTE_ACCENTS[paletteIdx];
-  const { r, g, b } = accent;
+  const r = Math.round(accent.r * 255);
+  const g = Math.round(accent.g * 255);
+  const b = Math.round(accent.b * 255);
   const accentRgb   = `rgb(${r}, ${g}, ${b})`;
   const accentMid   = `rgba(${r}, ${g}, ${b}, 0.35)`;
   const accentFaint = `rgba(${r}, ${g}, ${b}, 0.12)`;
