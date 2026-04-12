@@ -81,6 +81,7 @@ import { SectorLabel } from "./SectorLabel";
 import { DockOverlay } from "./DockOverlay";
 import type { DockPhase } from "./DockOverlay";
 import { WarpEntryDistortion } from "./WarpEntryDistortion";
+import { WarpExitMaterialize } from "./WarpExitMaterialize";
 import {
   RADIAL_BLUR_FRAG_SRC,
   CHROMATIC_ABERRATION_FRAG_SRC,
@@ -3635,6 +3636,13 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         crossing.  Zero cost when idle.
       */}
       <WarpEntryDistortion />
+      {/*
+        Sub-AC 2d-i: New-sector materialize radial flash-to-clear effect.
+        z-index 35: above WarpCanvas (30), below DockOverlay (50).
+        Active only for 500 ms (EXIT phase) per sector crossing.
+        Canvas is display:none when idle — zero rasterisation cost.
+      */}
+      <WarpExitMaterialize />
       {/* Virtual joystick — touch-only, hidden on desktop */}
       <VirtualJoystick
         onMove={setJoystickInput}
