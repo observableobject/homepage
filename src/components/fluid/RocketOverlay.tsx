@@ -48,6 +48,7 @@ import {
 import { isGameFrozen } from "@/lib/gameLoopStore";
 import { useWarpTransition } from "@/hooks/useWarpTransition";
 import { WarpPhase } from "@/lib/warpPhase";
+import { tickProximity } from "@/lib/proximityStore";
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -781,6 +782,12 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     // during a frame where warpFrozen was just lifted.
     rocketState.x = ((rocketState.x % 1) + 1) % 1;
     rocketState.y = ((rocketState.y % 1) + 1) % 1;
+
+    // ── Sub-AC 6b: Proximity detection — must run after wrap so position ──────
+    // is always in [0,1]² before distance calculation.
+    // tickProximity reads getCurrentSector() internally and compares to each
+    // landmark's sector; emits dockReady / dockClear events on threshold crossings.
+    tickProximity(rocketState.x, rocketState.y);
 
     } // end if (!isGameFrozen()) — physics + input block
 
