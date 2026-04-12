@@ -971,6 +971,45 @@ export interface FluidSceneHandle {
   setTurbulence: (value: number) => void;
 }
 
+// ─── AC 10: Content placeholder shells ───────────────────────────────────────
+
+/**
+ * ContentShell — Minimal placeholder content for each content sector.
+ *
+ * Per spec: "Content at merge = structural placeholder shells only."
+ * Each sector renders its title and a sparse ellipsis indicator.
+ * Full content arrives in post-launch iterations.
+ */
+function ContentShell({ contentKey }: { contentKey: ContentSectorKey | null }) {
+  if (!contentKey) return null;
+
+  const TITLES: Record<ContentSectorKey, string> = {
+    about:   "ABOUT",
+    work:    "WORK",
+    contact: "CONTACT",
+  };
+
+  return (
+    <div style={{ paddingTop: "2rem" }}>
+      <h1
+        style={{
+          fontSize: "0.65rem",
+          fontWeight: 600,
+          letterSpacing: "0.4em",
+          textTransform: "uppercase",
+          marginBottom: "2rem",
+          opacity: 0.6,
+        }}
+      >
+        {TITLES[contentKey]}
+      </h1>
+      <p style={{ opacity: 0.3, fontSize: "0.7rem", letterSpacing: "0.15em" }}>
+        · · ·
+      </p>
+    </div>
+  );
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
@@ -1276,6 +1315,10 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
 
       // 5. Sync the active-sector palette to the new sector.
       setFluidActiveSector(col, row);
+
+      // 6. AC 10: Update content sector key so SectorLabel renders correctly.
+      //    contentSectorKey() returns null for home/empty sectors.
+      setCurrentContentKey(contentSectorKey(col, row));
     });
 
     return unsub;
@@ -3148,6 +3191,17 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         onMove={setJoystickInput}
         onRelease={clearJoystickInput}
       />
+      {/* AC 10: Sector label — renders sector name for content sectors only.
+          Home sector returns null (maximum minimalism per spec). */}
+      <SectorLabel contentKey={currentContentKey} visible={dockPhase === "idle"} />
+      {/* AC 10: Dock overlay — full-screen content view shell.
+          Placeholder content per sector; full dock/undock choreography in later AC. */}
+      <DockOverlay
+        phase={dockPhase}
+        onUndockRequest={() => setDockPhase("idle")}
+      >
+        <ContentShell contentKey={currentContentKey} />
+      </DockOverlay>
     </>
   );
   }
