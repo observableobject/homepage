@@ -138,6 +138,180 @@ void main() {
 }
 `;
 
+// ─── Wormhole displacement field shaders ─────────────────────────────────────
+
+/**
+ * Wormhole displacement field — fragment shader (WebGL2 / GLSL 300 es).
+ *
+ * Computes a radial vector displacement field centered on `u_wormhole_origin`.
+ * The field is used to drive the hyperspace warp visual: each fragment is
+ * displaced radially outward (or inward on collapse) from the wormhole origin
+ * with a magnitude shaped by a Gaussian falloff.
+ *
+ * ── Displacement field math ──────────────────────────────────────────────────
+ *
+ *   delta     = v_uv − u_wormhole_origin          // vector from origin to fragment
+ *   dist      = length(delta)                      // scalar distance from origin
+ *   angle     = atan(delta.y, delta.x)             // polar angle (radians)
+ *
+ *   Gaussian falloff (smooth, bounded support):
+ *     falloff   = exp(−dist² / (2 · σ²))           // σ = u_wormhole_sigma
+ *     magnitude = u_wormhole_intensity · falloff
+ *
+ *   Alternative inverse-square falloff (sharper singularity near origin):
+ *     magnitude = u_wormhole_intensity / (dist² + ε)
+ *     (commented out — toggle by swapping the magnitude line)
+ *
+ *   displacement = normalize(delta) · magnitude    // radial outward vector
+ *
+ * ── Visual output ─────────────────────────────────────────────────────────────
+ * The fragment colour encodes the warp streaks:
+ *   - Luminance driven by displacement magnitude modulated by angular frequency
+ *     (streak lines radiating from origin).
+ *   - Alpha ramps with u_progress so the effect fades in/out cleanly.
+ *   - A subtle aberration tint (blue/white) reinforces the hyperspace aesthetic.
+ *
+ * ── Uniforms ──────────────────────────────────────────────────────────────────
+ *   u_time               — elapsed seconds since rAF loop start
+ *   u_resolution         — physical canvas size (width, height) in pixels
+ *   u_progress           — warp animation progress ∈ [0.0, 1.0]
+ *   u_wormhole_origin    — warp focal point in UV [0,1]² space
+ *   u_wormhole_intensity — peak displacement magnitude (try 0.5–2.0)
+ *   u_wormhole_sigma     — Gaussian falloff width; larger = wider warp cone (try 0.2–0.6)
+ */
+export const WORMHOLE_FRAG_SRC_300 = /* glsl */ `#version 300 es
+precision highp float;
+
+in  vec2 v_uv;
+out vec4 outColor;
+
+// ── Standard overlay uniforms ─────────────────────────────────────────────────
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform float u_progress;      // warp animation progress ∈ [0.0, 1.0]
+
+// ── Wormhole displacement field uniforms ──────────────────────────────────────
+/** Focal point of the warp distortion in UV [0,1]² space. */
+uniform vec2  u_wormhole_origin;
+/** Peak displacement magnitude — controls how strongly fragments are pulled. */
+uniform float u_wormhole_intensity;
+/** Gaussian falloff width — controls the spatial extent of the warp cone.
+ *  Smaller values produce a tight pinhole; larger values spread the distortion. */
+uniform float u_wormhole_sigma;
+
+// ── Streak count (baked constant — tune aesthetically) ─────────────────────
+// Number of radial streak lines emanating from the wormhole origin.
+const float STREAK_COUNT = 16.0;
+// Small epsilon to avoid divide-by-zero at the origin singularity.
+const float EPSILON = 1e-5;
+
+void main() {
+  // ── 1. Compute displacement vector field ────────────────────────────────────
+  // delta: vector from wormhole origin to this fragment in UV space.
+  // dist:  scalar distance.  angle: polar angle (used for streak modulation).
+  vec2  delta = v_uv - u_wormhole_origin;
+  float dist  = length(delta);
+  float angle = atan(delta.y, delta.x);   // ∈ [-π, π]
+
+  // Gaussian radial falloff — smooth bell curve centred on origin.
+  // σ² = sigma² prevents a hard edge and keeps field differentiable everywhere.
+  float sigma2  = u_wormhole_sigma * u_wormhole_sigma;
+  float falloff = exp(-(dist * dist) / (2.0 * sigma2));
+
+  // Displacement magnitude from Gaussian field.
+  // ── Swap to inverse-square variant by replacing the line below: ────────────
+  //   float magnitude = u_wormhole_intensity / (dist * dist + EPSILON);
+  float magnitude = u_wormhole_intensity * falloff;
+
+  // Normalised radial outward direction (safe against zero-length at origin).
+  vec2 radialDir   = delta / max(dist, EPSILON);
+  // Full displacement vector in UV space.
+  vec2 displacement = radialDir * magnitude;  // radial outward displacement
+
+  // ── 2. Streak modulation ─────────────────────────────────────────────────
+  // Angular frequency creates STREAK_COUNT evenly-spaced radial lines.
+  // sin² maps smoothly between 0 and 1 without harsh discontinuities.
+  float streakPhase = sin(angle * STREAK_COUNT * 0.5 + u_time * 2.0);
+  float streakMask  = streakPhase * streakPhase; // ∈ [0, 1], always non-negative
+
+  // Combine displacement magnitude with streak mask for luminance.
+  // clamp guards against overly bright or negative values.
+  float luminance = clamp(magnitude * streakMask * 2.0, 0.0, 1.0);
+
+  // Radial distance falloff for centre glow: bright near origin, fades outward.
+  float glow = falloff * 0.6;
+
+  // ── 3. Colour — blue-white hyperspace tint ─────────────────────────────────
+  // Streak lines: cool blue-white.  Core glow: hot white.
+  vec3 streakColour = vec3(0.55, 0.75, 1.0) * luminance;
+  vec3 glowColour   = vec3(0.85, 0.92, 1.0) * glow;
+  vec3 colour       = streakColour + glowColour;
+
+  // ── 4. Alpha — ramp with u_progress so effect fades in/out ─────────────────
+  // Ease-in for entry (progress 0→1), ease-out for exit (1→0 on reverse).
+  float alpha = u_progress * (magnitude + glow) * 2.5;
+  alpha = clamp(alpha, 0.0, 0.95);  // never fully opaque — let fluid show through
+
+  outColor = vec4(colour * alpha, alpha);  // premultiplied alpha
+}
+`;
+
+/**
+ * Wormhole displacement field — fragment shader (WebGL1 / GLSL ES 1.0 fallback).
+ *
+ * Functionally identical to WORMHOLE_FRAG_SRC_300; uses `gl_FragColor` and
+ * `varying` keyword required by GLSL ES 1.0 (Safari ≤ 14, older Android).
+ *
+ * See WORMHOLE_FRAG_SRC_300 for full documentation of the displacement math
+ * and uniform interface.
+ */
+export const WORMHOLE_FRAG_SRC_100 = /* glsl */ `
+precision highp float;
+
+varying vec2 v_uv;
+
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform float u_progress;
+
+uniform vec2  u_wormhole_origin;
+uniform float u_wormhole_intensity;
+uniform float u_wormhole_sigma;
+
+const float STREAK_COUNT = 16.0;
+const float EPSILON = 1.0e-5;
+
+void main() {
+  vec2  delta = v_uv - u_wormhole_origin;
+  float dist  = length(delta);
+  float angle = atan(delta.y, delta.x);
+
+  float sigma2  = u_wormhole_sigma * u_wormhole_sigma;
+  float falloff = exp(-(dist * dist) / (2.0 * sigma2));
+
+  // Gaussian displacement magnitude.
+  // Swap to inverse-square: u_wormhole_intensity / (dist * dist + EPSILON)
+  float magnitude = u_wormhole_intensity * falloff;
+
+  vec2 radialDir    = delta / max(dist, EPSILON);
+  vec2 displacement = radialDir * magnitude;
+
+  float streakPhase = sin(angle * STREAK_COUNT * 0.5 + u_time * 2.0);
+  float streakMask  = streakPhase * streakPhase;
+  float luminance   = clamp(magnitude * streakMask * 2.0, 0.0, 1.0);
+  float glow        = falloff * 0.6;
+
+  vec3 streakColour = vec3(0.55, 0.75, 1.0) * luminance;
+  vec3 glowColour   = vec3(0.85, 0.92, 1.0) * glow;
+  vec3 colour       = streakColour + glowColour;
+
+  float alpha = u_progress * (magnitude + glow) * 2.5;
+  alpha = clamp(alpha, 0.0, 0.95);
+
+  gl_FragColor = vec4(colour * alpha, alpha);
+}
+`;
+
 // ─── Compile / link pipeline ──────────────────────────────────────────────────
 
 /**
@@ -246,6 +420,36 @@ export interface OverlayUniformLocations {
 }
 
 /**
+ * Extended uniform locations for the wormhole displacement field shader.
+ *
+ * Inherits the three standard overlay uniforms and adds the three uniforms
+ * that parameterise the radial displacement field.
+ *
+ * Recommended default values:
+ *   u_wormhole_origin    → vec2(0.5, 0.5)  — screen centre
+ *   u_wormhole_intensity → 1.0             — moderate warp pull
+ *   u_wormhole_sigma     → 0.35            — wide-ish gaussian cone
+ */
+export interface WormholeUniformLocations extends OverlayUniformLocations {
+  /**
+   * Focal point of the displacement field in UV [0,1]² space.
+   * Set to the rocket's normalised screen position when triggering a warp.
+   */
+  u_wormhole_origin: WebGLUniformLocation | null;
+  /**
+   * Peak displacement magnitude — scales the radial vector field.
+   * Range 0.0–3.0; values >2.0 produce extreme tunnel-vision distortion.
+   */
+  u_wormhole_intensity: WebGLUniformLocation | null;
+  /**
+   * Gaussian falloff width (σ) in UV space.
+   * Controls the radial extent of the warp cone:
+   *   0.1 → tight pinhole   0.35 → medium cone   0.7 → wide field
+   */
+  u_wormhole_sigma: WebGLUniformLocation | null;
+}
+
+/**
  * Compiled overlay shader program plus pre-resolved attribute/uniform handles.
  *
  * Pass this to draw functions instead of carrying the raw WebGLProgram to
@@ -263,6 +467,18 @@ export interface OverlayProgramHandle {
    * False for the GLSL 100 WebGL1 fallback path.
    */
   isWebGL2: boolean;
+}
+
+/**
+ * Compiled wormhole displacement field shader program.
+ *
+ * Extends OverlayProgramHandle with the three wormhole-specific uniform
+ * locations pre-resolved so the hot draw path never calls
+ * `getUniformLocation`.
+ */
+export interface WormholeProgramHandle extends OverlayProgramHandle {
+  /** Wormhole-specific uniform locations (superset of base overlay uniforms). */
+  uniforms: WormholeUniformLocations;
 }
 
 // ─── Convenience builder ──────────────────────────────────────────────────────
@@ -359,6 +575,125 @@ export function buildOverlayProgram(
       // Expected for the no-op stub — the inactive uniforms are optimised out.
       console.debug(
         `[overlayShaders] Uniforms not active in program (may be optimised out by driver): ${missing}`
+      );
+    }
+  }
+
+  return { program, attribs, uniforms, isWebGL2 };
+}
+
+// ─── Wormhole program builder ─────────────────────────────────────────────────
+
+/**
+ * Build the wormhole displacement field shader program.
+ *
+ * Compiles the wormhole-specific fragment shader (WORMHOLE_FRAG_SRC_300 or
+ * WORMHOLE_FRAG_SRC_100) paired with the standard passthrough vertex shader,
+ * then resolves ALL uniform locations — both the base overlay set and the
+ * three wormhole-specific displacement uniforms — into a WormholeProgramHandle.
+ *
+ * Caller responsibilities:
+ *   1. Call once at GL context ready (not inside rAF).
+ *   2. Each frame: gl.useProgram(handle.program), then set uniforms.
+ *   3. Bind the quad VBO, enableVertexAttribArray, drawArrays(TRIANGLE_STRIP, 0, 4).
+ *   4. On context loss: discard handle and rebuild after context restore.
+ *
+ * Typical per-frame uniform update:
+ * ```ts
+ * const h = handle;
+ * gl.useProgram(h.program);
+ * if (h.uniforms.u_time)               gl.uniform1f(h.uniforms.u_time, elapsed);
+ * if (h.uniforms.u_resolution)         gl.uniform2f(h.uniforms.u_resolution, w, h_px);
+ * if (h.uniforms.u_progress)           gl.uniform1f(h.uniforms.u_progress, progress);
+ * if (h.uniforms.u_wormhole_origin)    gl.uniform2f(h.uniforms.u_wormhole_origin, ox, oy);
+ * if (h.uniforms.u_wormhole_intensity) gl.uniform1f(h.uniforms.u_wormhole_intensity, 1.0);
+ * if (h.uniforms.u_wormhole_sigma)     gl.uniform1f(h.uniforms.u_wormhole_sigma, 0.35);
+ * ```
+ *
+ * @param gl       - Active WebGL rendering context (WebGL2 or WebGL1 fallback).
+ * @param isWebGL2 - True if the context is WebGL2 (selects GLSL 300 es source).
+ * @returns WormholeProgramHandle on success, null on compile/link failure.
+ */
+export function buildWormholeProgram(
+  gl: WebGL2RenderingContext | WebGLRenderingContext,
+  isWebGL2: boolean
+): WormholeProgramHandle | null {
+  // ── Select GLSL sources ─────────────────────────────────────────────────────
+  const vertSrc = isWebGL2 ? OVERLAY_VERT_SRC_300 : OVERLAY_VERT_SRC_100;
+  const fragSrc = isWebGL2 ? WORMHOLE_FRAG_SRC_300 : WORMHOLE_FRAG_SRC_100;
+
+  // ── Compile vertex shader ───────────────────────────────────────────────────
+  const vert = compileShader(
+    gl,
+    gl.VERTEX_SHADER,
+    vertSrc,
+    `wormhole-vert (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!vert) return null;
+
+  // ── Compile wormhole fragment shader ────────────────────────────────────────
+  const frag = compileShader(
+    gl,
+    gl.FRAGMENT_SHADER,
+    fragSrc,
+    `wormhole-frag (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!frag) {
+    gl.deleteShader(vert);
+    return null;
+  }
+
+  // ── Link program ────────────────────────────────────────────────────────────
+  const program = linkProgram(gl, vert, frag);
+
+  // Compiled shader objects not needed after link — release GPU resources.
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+
+  if (!program) return null;
+
+  // ── Resolve attribute locations ─────────────────────────────────────────────
+  const attribs: OverlayAttribLocations = {
+    a_position: gl.getAttribLocation(program, "a_position"),
+  };
+
+  if (attribs.a_position === -1) {
+    console.warn(
+      "[overlayShaders] wormhole program: a_position not found. " +
+      "Vertex shader must declare `in vec2 a_position` (300 es) or " +
+      "`attribute vec2 a_position` (100)."
+    );
+  }
+
+  // ── Resolve standard overlay uniforms ───────────────────────────────────────
+  const baseUniforms: OverlayUniformLocations = {
+    u_time:       gl.getUniformLocation(program, "u_time"),
+    u_resolution: gl.getUniformLocation(program, "u_resolution"),
+    u_progress:   gl.getUniformLocation(program, "u_progress"),
+  };
+
+  // ── Resolve wormhole displacement field uniforms ─────────────────────────────
+  const wormholeUniforms: Omit<WormholeUniformLocations, keyof OverlayUniformLocations> = {
+    u_wormhole_origin:    gl.getUniformLocation(program, "u_wormhole_origin"),
+    u_wormhole_intensity: gl.getUniformLocation(program, "u_wormhole_intensity"),
+    u_wormhole_sigma:     gl.getUniformLocation(program, "u_wormhole_sigma"),
+  };
+
+  const uniforms: WormholeUniformLocations = { ...baseUniforms, ...wormholeUniforms };
+
+  // ── Dev-mode diagnostics ─────────────────────────────────────────────────────
+  if (process.env.NODE_ENV === "development") {
+    const missing = (Object.keys(uniforms) as (keyof WormholeUniformLocations)[])
+      .filter((k) => uniforms[k] === null)
+      .join(", ");
+    if (missing) {
+      console.warn(
+        `[overlayShaders] wormhole program: uniforms not active (may be ` +
+        `optimised out if u_progress=0): ${missing}`
+      );
+    } else {
+      console.debug(
+        "[overlayShaders] wormhole program compiled successfully — all uniforms active."
       );
     }
   }
