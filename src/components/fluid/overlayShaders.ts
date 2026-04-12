@@ -700,3 +700,448 @@ export function buildWormholeProgram(
 
   return { program, attribs, uniforms, isWebGL2 };
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ─── Space-bending geometry distortion ───────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// The wormhole displacement field above operates entirely in the fragment shader:
+// screen-space UV offsets produce visual streaks but the underlying mesh stays
+// flat.  This section adds TRUE vertex-level mesh curvature by:
+//
+//   1. Subdividing the fullscreen quad into an N×N grid mesh.
+//   2. In the vertex shader, displacing each grid vertex radially toward the
+//      wormhole origin using the same Gaussian field as the fragment shader.
+//   3. Passing BOTH the original UV (v_uv) and the warped UV (v_warped_uv) to
+//      the fragment shader so the streak/glow effects are computed relative to
+//      the bent geometry — guaranteeing visual coherence between the two passes.
+//
+// The result: the screen physically folds toward the wormhole mouth, and the
+// hyperspace streaks emanate from the correct warped geometry rather than a
+// flat plane.
+//
+// ── Coordination contract ────────────────────────────────────────────────────
+//
+//   Both the vertex warp and the fragment streak/glow use the identical Gaussian
+//   formula:
+//       falloff   = exp(-dist^2 / (2*sigma^2))
+//       magnitude = u_wormhole_intensity * falloff * u_progress
+//
+//   The vertex warp applies VERTEX_WARP_SCALE (0.25) to keep corners in frame;
+//   the fragment uses the full magnitude for streaks.
+//   Fragment receives v_warped_uv = post-displacement UV, so the delta-to-origin
+//   in the fragment is measured in warped space — the streak angle tracks the
+//   bent geometry, not the original flat quad.
+//
+// ── Mesh topology ────────────────────────────────────────────────────────────
+//   buildWarpMesh(subdivisions) -> WarpMesh
+//
+//   subdivisions=16 -> 17x17=289 vertices, 16x16x6=1536 indices
+//   Draw with: gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_SHORT, 0)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ─── Warp geometry vertex shader — WebGL2 (GLSL 300 es) ──────────────────────
+
+/**
+ * Warp geometry vertex shader — WebGL2 / GLSL 300 es.
+ *
+ * Displaces each vertex of the subdivided grid mesh radially toward the
+ * wormhole origin using the same Gaussian field used by the fragment shader.
+ *
+ * Outputs two UV varyings for fragment coherence:
+ *   v_uv        — original pre-warp UV [0,1]^2 (straight mapping from a_position)
+ *   v_warped_uv — UV derived from the warped NDC position (post-displacement)
+ *
+ * The fragment shader uses v_warped_uv as the base for its streak/glow
+ * calculations so both effects originate from the same geometric point,
+ * eliminating visual decoupling between mesh bend and screen-space distortion.
+ *
+ * Uniforms (must match WormholeUniformLocations):
+ *   u_progress           — [0,1] scales total warp amplitude
+ *   u_wormhole_origin    — focal point in UV [0,1]^2
+ *   u_wormhole_intensity — peak displacement magnitude
+ *   u_wormhole_sigma     — Gaussian falloff width (sigma) in UV space
+ *
+ * VERTEX_WARP_SCALE (0.25):
+ *   Keeps corners anchored near the viewport edges even at high intensity.
+ *   The fragment adds its own full-magnitude UV stretch on top.
+ */
+export const WARP_GEOM_VERT_SRC_300 = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 a_position;   // NDC position in [-1, 1]^2
+
+out vec2 v_uv;        // original UV [0, 1]^2  (pre-warp)
+out vec2 v_warped_uv; // UV of warped position (coherent base for frag effects)
+
+uniform float u_progress;
+uniform vec2  u_wormhole_origin;
+uniform float u_wormhole_intensity;
+uniform float u_wormhole_sigma;
+uniform float u_time;
+
+const float VERTEX_WARP_SCALE = 0.25;
+const float EPSILON            = 1.0e-5;
+
+void main() {
+  // 1. Original UV from NDC position
+  vec2 uv = a_position * 0.5 + 0.5;
+  v_uv = uv;
+
+  // 2. Gaussian displacement field — same formula as fragment shader
+  vec2  delta   = uv - u_wormhole_origin;
+  float dist    = length(delta);
+  float sigma2  = u_wormhole_sigma * u_wormhole_sigma;
+  float falloff = exp(-(dist * dist) / (2.0 * sigma2));
+
+  // Magnitude gated by progress — no bend at rest
+  float mag = u_wormhole_intensity * falloff * u_progress * VERTEX_WARP_SCALE;
+
+  // 3. Radial inward pull — vertices suck toward wormhole origin
+  vec2 radialDir  = delta / max(dist, EPSILON);
+  vec2 uvPull     = -radialDir * mag;
+
+  // UV displacement to NDC: UV units x 2 = NDC units
+  vec2 warpedNDC  = a_position + uvPull * 2.0;
+
+  // 4. Warped UV — what UV this vertex maps to after geometric deformation
+  // Fragment shader uses this as coherent base for streak/glow calculations
+  v_warped_uv = warpedNDC * 0.5 + 0.5;
+
+  // 5. Output displaced clip-space position
+  gl_Position = vec4(warpedNDC, 0.0, 1.0);
+}
+`;
+
+/**
+ * Warp geometry vertex shader — WebGL1 / GLSL ES 1.0 fallback.
+ *
+ * Functionally identical to WARP_GEOM_VERT_SRC_300; uses attribute/varying
+ * keywords required by GLSL ES 1.0 (Safari <= 14, older Android WebViews).
+ */
+export const WARP_GEOM_VERT_SRC_100 = /* glsl */ `
+precision highp float;
+
+attribute vec2 a_position;
+
+varying vec2 v_uv;
+varying vec2 v_warped_uv;
+
+uniform float u_progress;
+uniform vec2  u_wormhole_origin;
+uniform float u_wormhole_intensity;
+uniform float u_wormhole_sigma;
+uniform float u_time;
+
+const float VERTEX_WARP_SCALE = 0.25;
+const float EPSILON            = 1.0e-5;
+
+void main() {
+  vec2 uv = a_position * 0.5 + 0.5;
+  v_uv = uv;
+
+  vec2  delta   = uv - u_wormhole_origin;
+  float dist    = length(delta);
+  float sigma2  = u_wormhole_sigma * u_wormhole_sigma;
+  float falloff = exp(-(dist * dist) / (2.0 * sigma2));
+
+  float mag       = u_wormhole_intensity * falloff * u_progress * VERTEX_WARP_SCALE;
+  vec2 radialDir  = delta / max(dist, EPSILON);
+  vec2 uvPull     = -radialDir * mag;
+  vec2 warpedNDC  = a_position + uvPull * 2.0;
+
+  v_warped_uv = warpedNDC * 0.5 + 0.5;
+  gl_Position = vec4(warpedNDC, 0.0, 1.0);
+}
+`;
+
+// ─── Warp geometry fragment shader — WebGL2 (GLSL 300 es) ────────────────────
+
+/**
+ * Warp geometry fragment shader — WebGL2 / GLSL 300 es.
+ *
+ * Coordinated with the warp geometry vertex shader:
+ *   - Receives v_warped_uv (UV of the geometrically displaced vertex) and
+ *     v_uv (original UV).
+ *   - Computes streaks and glow relative to v_warped_uv so the visual effects
+ *     trace the bent mesh, not the original flat quad.
+ *   - Adds a curvature highlight term driven by |v_warped_uv - v_uv| to
+ *     accent the most bent regions of the mesh — brighter where warp is
+ *     strongest.
+ *
+ * Visual layers:
+ *   streakColour    — radial lines from wormhole origin, blue-white
+ *   glowColour      — Gaussian glow around origin, warm white
+ *   curvColour      — event-horizon fold accent, electric blue
+ *
+ * Coherence guarantee:
+ *   Both vertex displacement and fragment delta-to-origin use identical
+ *   Gaussian parameters.  Fragment streak phase is computed from v_warped_uv
+ *   so streak lines always align with the bent geometry.
+ */
+export const WARP_GEOM_FRAG_SRC_300 = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 v_uv;        // original (pre-warp) UV  [0, 1]^2
+in vec2 v_warped_uv; // warped UV (post vertex displacement) [0, 1]^2
+
+out vec4 outColor;
+
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform float u_progress;
+uniform vec2  u_wormhole_origin;
+uniform float u_wormhole_intensity;
+uniform float u_wormhole_sigma;
+
+const float STREAK_COUNT = 16.0;
+const float EPSILON       = 1.0e-5;
+
+void main() {
+  // 1. Displacement field measured from WARPED position
+  // Streaks track the bent geometry, not the original flat quad
+  vec2  delta  = v_warped_uv - u_wormhole_origin;
+  float dist   = length(delta);
+  float angle  = atan(delta.y, delta.x);
+
+  float sigma2  = u_wormhole_sigma * u_wormhole_sigma;
+  float falloff = exp(-(dist * dist) / (2.0 * sigma2));
+  float magnitude = u_wormhole_intensity * falloff;
+
+  // 2. Radial streak modulation — STREAK_COUNT lines, animated with u_time
+  float streakPhase = sin(angle * STREAK_COUNT * 0.5 + u_time * 2.0);
+  float streakMask  = streakPhase * streakPhase;
+  float luminance   = clamp(magnitude * streakMask * 2.0, 0.0, 1.0);
+  float glow        = falloff * 0.6;
+
+  // 3. Curvature highlight — bright ring where mesh bend is maximal
+  // v_warped_uv diverges from v_uv proportionally to vertex displacement
+  float warpDelta  = length(v_warped_uv - v_uv);
+  float curvature  = clamp(warpDelta * 10.0, 0.0, 1.0);
+  float curvRing   = smoothstep(0.0, 1.0, curvature) * (1.0 - curvature * 0.5);
+
+  // 4. Colour
+  vec3 streakColour = vec3(0.55, 0.75, 1.00) * luminance;
+  vec3 glowColour   = vec3(0.85, 0.92, 1.00) * glow;
+  vec3 curvColour   = vec3(0.40, 0.65, 1.00) * curvRing * 0.5;
+  vec3 colour       = streakColour + glowColour + curvColour;
+
+  // 5. Alpha — ramp with progress, never fully opaque
+  float alpha = u_progress * (magnitude + glow + curvRing * 0.4) * 2.5;
+  alpha = clamp(alpha, 0.0, 0.95);
+
+  outColor = vec4(colour * alpha, alpha);
+}
+`;
+
+/**
+ * Warp geometry fragment shader — WebGL1 / GLSL ES 1.0 fallback.
+ * Functionally identical to WARP_GEOM_FRAG_SRC_300; uses gl_FragColor
+ * and varying keywords required by GLSL ES 1.0.
+ */
+export const WARP_GEOM_FRAG_SRC_100 = /* glsl */ `
+precision highp float;
+
+varying vec2 v_uv;
+varying vec2 v_warped_uv;
+
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform float u_progress;
+uniform vec2  u_wormhole_origin;
+uniform float u_wormhole_intensity;
+uniform float u_wormhole_sigma;
+
+const float STREAK_COUNT = 16.0;
+const float EPSILON       = 1.0e-5;
+
+void main() {
+  vec2  delta  = v_warped_uv - u_wormhole_origin;
+  float dist   = length(delta);
+  float angle  = atan(delta.y, delta.x);
+
+  float sigma2    = u_wormhole_sigma * u_wormhole_sigma;
+  float falloff   = exp(-(dist * dist) / (2.0 * sigma2));
+  float magnitude = u_wormhole_intensity * falloff;
+
+  float streakPhase = sin(angle * STREAK_COUNT * 0.5 + u_time * 2.0);
+  float streakMask  = streakPhase * streakPhase;
+  float luminance   = clamp(magnitude * streakMask * 2.0, 0.0, 1.0);
+  float glow        = falloff * 0.6;
+
+  float warpDelta = length(v_warped_uv - v_uv);
+  float curvature = clamp(warpDelta * 10.0, 0.0, 1.0);
+  float curvRing  = curvature * (1.0 - curvature * 0.5);
+
+  vec3 streakColour = vec3(0.55, 0.75, 1.00) * luminance;
+  vec3 glowColour   = vec3(0.85, 0.92, 1.00) * glow;
+  vec3 curvColour   = vec3(0.40, 0.65, 1.00) * curvRing * 0.5;
+  vec3 colour       = streakColour + glowColour + curvColour;
+
+  float alpha = u_progress * (magnitude + glow + curvRing * 0.4) * 2.5;
+  alpha = clamp(alpha, 0.0, 0.95);
+
+  gl_FragColor = vec4(colour * alpha, alpha);
+}
+`;
+
+// ─── Subdivided mesh geometry ─────────────────────────────────────────────────
+
+/**
+ * Indexed triangle mesh for the warp geometry draw call.
+ *
+ * Upload once to GL buffers; draw every frame with:
+ *   gl.drawElements(gl.TRIANGLES, mesh.indexCount, gl.UNSIGNED_SHORT, 0)
+ */
+export interface WarpMesh {
+  /** Vertex positions in NDC [-1, 1]^2, packed as [x0, y0, x1, y1, ...]. */
+  vertices: Float32Array;
+  /** Triangle indices. Fits in UNSIGNED_SHORT (max index <= 65535). */
+  indices: Uint16Array;
+  /** Total vertex count. */
+  vertexCount: number;
+  /** Total index count (triangles * 3). */
+  indexCount: number;
+  /** Grid quads per side; vertexCount = (subdivisions+1)^2. */
+  subdivisions: number;
+}
+
+/**
+ * Build an axis-aligned grid mesh for vertex-level warp distortion.
+ *
+ * Generates an (N+1)x(N+1) vertex grid covering NDC [-1, 1]^2,
+ * triangulated into N*N quads (2 CCW triangles each).
+ *
+ * With subdivisions=16: 289 vertices, 1536 indices — fast on mobile GPUs.
+ *
+ * @param subdivisions - Quads per side. Default 16. Range: 8 (mobile) – 32 (desktop).
+ */
+export function buildWarpMesh(subdivisions: number = 16): WarpMesh {
+  const n        = subdivisions + 1;
+  const vertices = new Float32Array(n * n * 2);
+  const indices  = new Uint16Array(subdivisions * subdivisions * 6);
+
+  // Vertex positions — row-major, vertex (i,j) at offset (j*n+i)*2
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      const vi          = (j * n + i) * 2;
+      vertices[vi    ]  = (i / subdivisions) * 2.0 - 1.0;
+      vertices[vi + 1]  = (j / subdivisions) * 2.0 - 1.0;
+    }
+  }
+
+  // Triangle indices — CCW winding, 2 triangles per quad
+  let idx = 0;
+  for (let j = 0; j < subdivisions; j++) {
+    for (let i = 0; i < subdivisions; i++) {
+      const tl = j * n + i;
+      const tr = tl + 1;
+      const bl = (j + 1) * n + i;
+      const br = bl + 1;
+
+      indices[idx++] = tl; indices[idx++] = bl; indices[idx++] = tr;
+      indices[idx++] = tr; indices[idx++] = bl; indices[idx++] = br;
+    }
+  }
+
+  return { vertices, indices, vertexCount: n * n, indexCount: indices.length, subdivisions };
+}
+
+// ─── Warp geometry program handle ────────────────────────────────────────────
+
+/**
+ * Program handle for the warp geometry shader.
+ *
+ * Extends WormholeProgramHandle with a subdivisions field so callers can
+ * verify mesh/program alignment.  Uniform interface is identical to
+ * WormholeProgramHandle — no draw-call changes needed beyond:
+ *   - Swapping the program handle
+ *   - Using drawElements (indexed) instead of drawArrays (strip)
+ */
+export interface WarpGeometryProgramHandle extends WormholeProgramHandle {
+  /** Grid subdivisions used when building the accompanying WarpMesh. */
+  subdivisions: number;
+}
+
+// ─── Warp geometry program builder ───────────────────────────────────────────
+
+/**
+ * Build the warp geometry shader program.
+ *
+ * Compiles WARP_GEOM_VERT + WARP_GEOM_FRAG (300es or 100 based on context),
+ * resolves all uniform locations, returns a WarpGeometryProgramHandle.
+ *
+ * Usage — one-time setup:
+ *   const mesh   = buildWarpMesh(16);
+ *   const handle = buildWarpGeometryProgram(gl, isWebGL2, 16);
+ *
+ *   const vbo = gl.createBuffer();
+ *   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+ *   gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
+ *
+ *   const ibo = gl.createBuffer();
+ *   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+ *   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+ *
+ * Usage — each frame:
+ *   gl.useProgram(handle.program);
+ *   // set all uniforms (same interface as WormholeProgramHandle)
+ *   gl.drawElements(gl.TRIANGLES, mesh.indexCount, gl.UNSIGNED_SHORT, 0);
+ *
+ * @param gl           - Active WebGL context.
+ * @param isWebGL2     - True for WebGL2 (300es); false for WebGL1 fallback.
+ * @param subdivisions - Must match the WarpMesh passed at draw time. Default 16.
+ */
+export function buildWarpGeometryProgram(
+  gl: WebGL2RenderingContext | WebGLRenderingContext,
+  isWebGL2: boolean,
+  subdivisions: number = 16
+): WarpGeometryProgramHandle | null {
+  const vertSrc = isWebGL2 ? WARP_GEOM_VERT_SRC_300 : WARP_GEOM_VERT_SRC_100;
+  const fragSrc = isWebGL2 ? WARP_GEOM_FRAG_SRC_300 : WARP_GEOM_FRAG_SRC_100;
+
+  const vert = compileShader(
+    gl, gl.VERTEX_SHADER, vertSrc,
+    `warp-geom-vert (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!vert) return null;
+
+  const frag = compileShader(
+    gl, gl.FRAGMENT_SHADER, fragSrc,
+    `warp-geom-frag (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!frag) { gl.deleteShader(vert); return null; }
+
+  const program = linkProgram(gl, vert, frag);
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+  if (!program) return null;
+
+  const attribs: OverlayAttribLocations = {
+    a_position: gl.getAttribLocation(program, "a_position"),
+  };
+  if (attribs.a_position === -1) {
+    console.warn("[overlayShaders] warp-geom: a_position attribute not found.");
+  }
+
+  const uniforms: WormholeUniformLocations = {
+    u_time:               gl.getUniformLocation(program, "u_time"),
+    u_resolution:         gl.getUniformLocation(program, "u_resolution"),
+    u_progress:           gl.getUniformLocation(program, "u_progress"),
+    u_wormhole_origin:    gl.getUniformLocation(program, "u_wormhole_origin"),
+    u_wormhole_intensity: gl.getUniformLocation(program, "u_wormhole_intensity"),
+    u_wormhole_sigma:     gl.getUniformLocation(program, "u_wormhole_sigma"),
+  };
+
+  if (process.env.NODE_ENV === "development") {
+    const missing = (Object.keys(uniforms) as (keyof WormholeUniformLocations)[])
+      .filter((k) => uniforms[k] === null).join(", ");
+    if (missing) {
+      console.warn(`[overlayShaders] warp-geom: uniforms not active (optimised out at progress=0): ${missing}`);
+    } else {
+      console.debug("[overlayShaders] warp-geom program compiled — all uniforms active.");
+    }
+  }
+
+  return { program, attribs, uniforms, isWebGL2, subdivisions };
+}
