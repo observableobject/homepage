@@ -594,14 +594,18 @@ export const joystickInput = {
 /**
  * Called by VirtualJoystick onMove — updates joystick input state.
  * dx/dy are normalized knob offsets in [-1, +1].
- * Magnitude is computed here (once per touch event) rather than in the hot rAF path.
+ * magnitude is pre-computed by VirtualJoystick (already dead-zone filtered);
+ * if omitted it is computed here as a fallback.
  */
-export function setJoystickInput(dx: number, dy: number): void {
+export function setJoystickInput(dx: number, dy: number, magnitude?: number): void {
   joystickInput.dx = dx;
   joystickInput.dy = dy;
-  // Clamp to 1.0 — in theory the normalizer in VirtualJoystick already ensures
-  // magnitude ≤ 1, but guard here in case of floating-point overshoot.
-  joystickInput.magnitude = Math.min(Math.sqrt(dx * dx + dy * dy), 1.0);
+  // Accept pre-computed magnitude from VirtualJoystick (already dead-zone
+  // filtered) or compute it here.  Clamp to 1.0 guards floating-point overshoot.
+  joystickInput.magnitude =
+    magnitude !== undefined
+      ? Math.min(magnitude, 1.0)
+      : Math.min(Math.sqrt(dx * dx + dy * dy), 1.0);
   joystickInput.active = true;
 }
 

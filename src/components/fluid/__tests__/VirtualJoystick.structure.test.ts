@@ -13,6 +13,7 @@ import {
   RING_SIZE,
   KNOB_SIZE,
   MAX_TRAVEL,
+  DEAD_ZONE_RADIUS,
   JOYSTICK_Z_INDEX,
   RING_BORDER_OPACITY_IDLE,
   RING_BORDER_OPACITY_ACTIVE,
@@ -50,6 +51,11 @@ describe("VirtualJoystick — static geometry constants", () => {
 
   test("MAX_TRAVEL matches derived formula", () => {
     expect(MAX_TRAVEL).toBe((RING_SIZE - KNOB_SIZE) / 2 - 4);
+  });
+
+  test("DEAD_ZONE_RADIUS is a positive number smaller than MAX_TRAVEL", () => {
+    expect(DEAD_ZONE_RADIUS).toBeGreaterThan(0);
+    expect(DEAD_ZONE_RADIUS).toBeLessThan(MAX_TRAVEL);
   });
 });
 

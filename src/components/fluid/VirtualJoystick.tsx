@@ -42,6 +42,16 @@ export const KNOB_SIZE = 50;
  *  so the knob never clips outside the ring border. */
 export const MAX_TRAVEL = (RING_SIZE - KNOB_SIZE) / 2 - 4;
 
+/**
+ * Dead-zone radius in pixels.  Finger jitter within this radius from the
+ * ring centre outputs a zero vector (normX=normY=magnitude=0) so the rocket
+ * doesn't drift when the thumb rests at the knob centre.
+ *
+ * Kept small (hardware-level filter) — the control-layer dead zone
+ * (JOY_DEAD in useRocketInput) handles the semantic "is this intentional" gate.
+ */
+export const DEAD_ZONE_RADIUS = 4;
+
 /** Z-index for the joystick overlay — matches MobileHUD stacking layer. */
 export const JOYSTICK_Z_INDEX = 20;
 
@@ -83,11 +93,22 @@ export const KNOB_DOT_OPACITY_ACTIVE = 1.0;
  *
  * Given the ring centre coordinates (cx, cy), a pointer/touch position
  * (clientX, clientY), and the maximum travel radius (defaults to MAX_TRAVEL),
- * returns the clamped pixel displacement and normalised direction vector.
+ * returns the clamped pixel displacement, normalised direction vector, and
+ * normalised magnitude.
  *
- * Return tuple: [rawX, rawY, normX, normY]
- *   rawX / rawY — pixel offset from centre, magnitude ≤ maxTravel
- *   normX / normY — normalised to [-1, +1]; +x = right, +y = down
+ * Return tuple: [rawX, rawY, normX, normY, magnitude]
+ *   rawX / rawY  — pixel offset from centre (clamped to maxTravel); used for
+ *                  visual knob position.  Always tracks the finger so the user
+ *                  sees where they are touching, even inside the dead zone.
+ *   normX / normY — normalised to [-1, +1]; +x = right, +y = down.
+ *                  Zero inside the dead zone (< DEAD_ZONE_RADIUS from centre).
+ *   magnitude    — Euclidean length of (normX, normY) ∈ [0, 1].
+ *                  Zero inside dead zone; 1 at full ring extension.
+ *
+ * Dead-zone behaviour:
+ *   When the raw pixel distance from ring centre < deadZone, normX/normY/magnitude
+ *   are returned as 0 to filter jitter.  The raw pixel offset (rawX, rawY) is
+ *   still returned for the knob visual so it tracks the finger position.
  *
  * Exported for unit-testing in a Node environment (no DOM required).
  */
@@ -96,8 +117,9 @@ export function computeJoystickDelta(
   ringCenterY: number,
   clientX: number,
   clientY: number,
-  maxTravel: number = MAX_TRAVEL
-): [number, number, number, number] {
+  maxTravel: number = MAX_TRAVEL,
+  deadZone: number = DEAD_ZONE_RADIUS
+): [number, number, number, number, number] {
   let rawX = clientX - ringCenterX;
   let rawY = clientY - ringCenterY;
 
@@ -110,19 +132,32 @@ export function computeJoystickDelta(
   }
 
   // Guard: if maxTravel is 0 (degenerate ring), return zero vector.
-  if (maxTravel === 0) return [0, 0, 0, 0];
+  if (maxTravel === 0) return [0, 0, 0, 0, 0];
+
+  // Dead zone: within deadZone pixels of centre, output zero signal.
+  // Raw pixel offset still returned so the knob visual tracks the finger.
+  if (dist <= deadZone) {
+    return [rawX, rawY, 0, 0, 0];
+  }
 
   const normX = rawX / maxTravel; // [-1, +1]  (+x = right)
   const normY = rawY / maxTravel; // [-1, +1]  (+y = screen-down)
 
-  return [rawX, rawY, normX, normY];
+  // Magnitude in [0, 1] — Euclidean length of the normalised vector.
+  const magnitude = Math.min(Math.sqrt(normX * normX + normY * normY), 1.0);
+
+  return [rawX, rawY, normX, normY, magnitude];
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface VirtualJoystickProps {
-  /** Called every frame while joystick is active. dx/dy ∈ [-1, +1]. */
-  onMove: (dx: number, dy: number) => void;
+  /**
+   * Called on every touch/pointer move while the joystick is active.
+   *   dx / dy    — normalised direction vector ∈ [-1, +1]; zero in dead zone.
+   *   magnitude  — Euclidean length of (dx, dy) ∈ [0, 1]; 0 in dead zone.
+   */
+  onMove: (dx: number, dy: number, magnitude: number) => void;
   /** Called when touch ends — rocket should coast/drift. */
   onRelease: () => void;
 }
@@ -184,13 +219,13 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
   // ─── Touch handlers ──────────────────────────────────────────────────────
 
   /**
-   * Compute normalised (dx, dy) from a pointer/touch clientX/Y relative to ring centre.
-   * Delegates to the exported pure function `computeJoystickDelta`.
+   * Compute normalised (dx, dy) and magnitude from a pointer/touch clientX/Y
+   * relative to ring centre.  Delegates to `computeJoystickDelta`.
    */
   const computeDelta = useCallback(
-    (clientX: number, clientY: number): [number, number, number, number] => {
+    (clientX: number, clientY: number): [number, number, number, number, number] => {
       const ring = ringRef.current;
-      if (!ring) return [0, 0, 0, 0];
+      if (!ring) return [0, 0, 0, 0, 0];
 
       const rect = ring.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
@@ -212,12 +247,12 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
       const touch = e.changedTouches[0];
       activeTouchId.current = touch.identifier;
 
-      const [rawX, rawY, normX, normY] = computeDelta(
+      const [rawX, rawY, normX, normY, magnitude] = computeDelta(
         touch.clientX,
         touch.clientY
       );
       setKnobOffset([rawX, rawY]);
-      onMove(normX, normY);
+      onMove(normX, normY, magnitude);
     },
     [computeDelta, onMove]
   );
@@ -238,12 +273,12 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
 
       e.preventDefault(); // Prevent scroll while joysticking.
 
-      const [rawX, rawY, normX, normY] = computeDelta(
+      const [rawX, rawY, normX, normY, magnitude] = computeDelta(
         touch.clientX,
         touch.clientY
       );
       setKnobOffset([rawX, rawY]);
-      onMove(normX, normY);
+      onMove(normX, normY, magnitude);
     },
     [computeDelta, onMove]
   );
@@ -280,9 +315,9 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
 
       activePointerId.current = e.pointerId;
 
-      const [rawX, rawY, normX, normY] = computeDelta(e.clientX, e.clientY);
+      const [rawX, rawY, normX, normY, magnitude] = computeDelta(e.clientX, e.clientY);
       setKnobOffset([rawX, rawY]);
-      onMove(normX, normY);
+      onMove(normX, normY, magnitude);
     },
     [computeDelta, onMove]
   );
@@ -291,9 +326,9 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (activePointerId.current !== e.pointerId) return;
 
-      const [rawX, rawY, normX, normY] = computeDelta(e.clientX, e.clientY);
+      const [rawX, rawY, normX, normY, magnitude] = computeDelta(e.clientX, e.clientY);
       setKnobOffset([rawX, rawY]);
-      onMove(normX, normY);
+      onMove(normX, normY, magnitude);
     },
     [computeDelta, onMove]
   );
