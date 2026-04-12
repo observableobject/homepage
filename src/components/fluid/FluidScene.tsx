@@ -6,6 +6,7 @@ import { MicIndicator } from "@/components/ui/MicIndicator";
 import { MobileHUD } from "./MobileHUD";
 import { RocketOverlay } from "./RocketOverlay";
 import { WarpCanvas, WarpCanvasHandle } from "./WarpCanvas";
+import { LandmarkCanvas } from "./LandmarkCanvas";
 import { OverlayGLCanvas, OverlayGLCanvasHandle } from "./OverlayGLCanvas";
 import { VirtualJoystick } from "./VirtualJoystick";
 import {
@@ -3865,6 +3866,14 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         onLongPress={togglePhysicsPanel}
       />
       <PhysicsPanel />
+      {/*
+        Sub-AC 6a-ii-C: Landmark canvas — sector icon layer.
+        z-index 5: above fluid sim (z:auto), below rocket SVG (z:10).
+        Renders ring/gate/beacon landmark shapes at the centre of content
+        sectors via world-to-sector coordinate offset math.  Subscribes
+        internally to sector-entry events — no FluidScene state required.
+      */}
+      <LandmarkCanvas />
       {/* Rocket ship SVG overlay — spawns at random position on mount */}
       <RocketOverlay />
       {/*
