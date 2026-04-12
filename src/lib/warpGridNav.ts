@@ -29,7 +29,7 @@
  * ─── Event channels ───────────────────────────────────────────────────────────
  *
  *   subscribeWarpStart(cb)          — fires at crossing (IDLE→ENTRY)
- *                                     cb receives (pendingCol, pendingRow)
+ *                                     cb receives (fromCol, fromRow, toCol, toRow)
  *                                     → start warp animation, freeze rocket
  *
  *   subscribeWarpSectorAdvance(cb)  — fires at TUNNEL→EXIT boundary
@@ -64,7 +64,7 @@
  *
  *   // In RocketOverlay rAF loop (at physical crossing):
  *   import { triggerCrossing } from '@/lib/warpGridNav';
- *   triggerCrossing(nextCol, nextRow);   // replaces emitSectorEntry for aesthetics
+ *   triggerCrossing(curCol, curRow, nextCol, nextRow);  // origin + destination
  *
  *   // In FluidScene (param tweens):
  *   import { subscribeWarpSectorAdvance } from '@/lib/warpGridNav';
@@ -89,8 +89,20 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-/** Callback fired at physical sector crossing (IDLE→ENTRY). */
-export type WarpStartCallback = (col: number, row: number) => void;
+/**
+ * Callback fired at physical sector crossing (IDLE→ENTRY).
+ *
+ * @param fromCol  Origin sector column (the sector the rocket is leaving).
+ * @param fromRow  Origin sector row.
+ * @param toCol    Destination sector column (pre-wrapped).
+ * @param toRow    Destination sector row (pre-wrapped).
+ */
+export type WarpStartCallback = (
+  fromCol: number,
+  fromRow: number,
+  toCol: number,
+  toRow: number,
+) => void;
 
 /** Callback fired at TUNNEL→EXIT boundary — official sector-index advance. */
 export type WarpSectorAdvanceCallback = (col: number, row: number) => void;
@@ -102,6 +114,10 @@ export type WarpCompleteCallback = (col: number, row: number) => void;
 
 /** Current warp phase — IDLE when no transition is in flight. */
 let _phase: WarpPhase = WarpPhase.IDLE;
+
+/** Origin sector for the in-flight transition (sector rocket is leaving). */
+let _originCol: number | null = null;
+let _originRow: number | null = null;
 
 /** Destination sector for the in-flight transition (null when IDLE). */
 let _pendingCol: number | null = null;
@@ -139,6 +155,8 @@ function _clearTimers(): void {
 /** Reset to IDLE state. */
 function _resetToIdle(): void {
   _phase       = WarpPhase.IDLE;
+  _originCol   = null;
+  _originRow   = null;
   _pendingCol  = null;
   _pendingRow  = null;
   _phaseStartMs = 0;
@@ -166,22 +184,26 @@ function _resetToIdle(): void {
  *   - Returns to IDLE.
  *   - Fires all `subscribeWarpComplete` callbacks.
  *
- * @param col  Destination sector column (pre-wrapped by sectorTransitionStore).
- * @param row  Destination sector row   (pre-wrapped by sectorTransitionStore).
+ * @param fromCol  Origin sector column (sector the rocket is leaving).
+ * @param fromRow  Origin sector row.
+ * @param col      Destination sector column (pre-wrapped by sectorTransitionStore).
+ * @param row      Destination sector row   (pre-wrapped by sectorTransitionStore).
  */
-export function triggerCrossing(col: number, row: number): void {
+export function triggerCrossing(fromCol: number, fromRow: number, col: number, row: number): void {
   // Cancel any in-flight timers from a previous transition
   _clearTimers();
 
   // Advance to ENTRY
   _phase        = WarpPhase.ENTRY;
+  _originCol    = fromCol;
+  _originRow    = fromRow;
   _pendingCol   = col;
   _pendingRow   = row;
   _phaseStartMs = typeof performance !== 'undefined' ? performance.now() : 0;
 
-  // Fire IDLE→ENTRY event synchronously
+  // Fire IDLE→ENTRY event synchronously (origin + destination)
   for (const fn of _startListeners) {
-    try { fn(col, row); } catch (e) {
+    try { fn(fromCol, fromRow, col, row); } catch (e) {
       if (process.env.NODE_ENV !== 'production') console.error('[warpGridNav] warpStart callback threw:', e);
     }
   }
@@ -271,6 +293,17 @@ export function getCurrentWarpPhase(): WarpPhase {
 }
 
 /**
+ * Get the origin sector for the in-flight transition (the sector the rocket
+ * is leaving / has just left).
+ *
+ * Returns `null` when IDLE.
+ */
+export function getOriginSector(): readonly [number, number] | null {
+  if (_originCol === null || _originRow === null) return null;
+  return [_originCol, _originRow] as const;
+}
+
+/**
  * Get the destination sector for the in-flight transition.
  *
  * Returns `null` when IDLE.
@@ -313,7 +346,8 @@ export function isWarpActive(): boolean {
  * @returns   Unsubscribe function.
  *
  * @example
- * const unsub = subscribeWarpStart((col, row) => {
+ * const unsub = subscribeWarpStart((fromCol, fromRow, toCol, toRow) => {
+ *   console.log(`Warp: [${fromCol},${fromRow}] → [${toCol},${toRow}]`);
  *   warp.start(); // useWarpTransition rAF sequence
  * });
  */
@@ -379,9 +413,11 @@ export function subscribeWarpComplete(fn: WarpCompleteCallback): () => void {
  */
 export function __resetForTest(): void {
   _clearTimers();
-  _phase       = WarpPhase.IDLE;
-  _pendingCol  = null;
-  _pendingRow  = null;
+  _phase        = WarpPhase.IDLE;
+  _originCol    = null;
+  _originRow    = null;
+  _pendingCol   = null;
+  _pendingRow   = null;
   _phaseStartMs = 0;
   _startListeners.clear();
   _advanceListeners.clear();

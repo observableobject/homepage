@@ -2,8 +2,9 @@
  * warpGridNav.test.ts — Unit tests for the grid navigation phase-state machine.
  *
  * Coverage:
- *   - triggerCrossing fires warpStart subscribers synchronously
+ *   - triggerCrossing fires warpStart subscribers synchronously with origin+dest
  *   - triggerCrossing sets phase to ENTRY immediately
+ *   - getOriginSector returns the sector the rocket is leaving
  *   - getPendingSector returns destination sector during transition
  *   - subscribeWarpSectorAdvance fires after ENTRY + TUNNEL ms
  *   - subscribeWarpComplete fires after TOTAL_DURATION ms
@@ -22,6 +23,7 @@ import {
   subscribeWarpSectorAdvance,
   subscribeWarpComplete,
   getCurrentWarpPhase,
+  getOriginSector,
   getPendingSector,
   getWarpPhaseProgress,
   isWarpActive,
@@ -49,12 +51,13 @@ afterEach(() => {
 // ─── subscribeWarpStart ────────────────────────────────────────────────────────
 
 describe('subscribeWarpStart', () => {
-  it('fires synchronously at triggerCrossing', () => {
+  it('fires synchronously at triggerCrossing with origin + destination', () => {
     const cb = jest.fn();
     subscribeWarpStart(cb);
-    triggerCrossing(3, 1);
+    triggerCrossing(2, 2, 3, 1);
     expect(cb).toHaveBeenCalledTimes(1);
-    expect(cb).toHaveBeenCalledWith(3, 1);
+    // callback receives (fromCol, fromRow, toCol, toRow)
+    expect(cb).toHaveBeenCalledWith(2, 2, 3, 1);
   });
 
   it('fires multiple subscribers', () => {
@@ -62,7 +65,7 @@ describe('subscribeWarpStart', () => {
     const b = jest.fn();
     subscribeWarpStart(a);
     subscribeWarpStart(b);
-    triggerCrossing(0, 0);
+    triggerCrossing(2, 2, 0, 0);
     expect(a).toHaveBeenCalledTimes(1);
     expect(b).toHaveBeenCalledTimes(1);
   });
@@ -71,7 +74,7 @@ describe('subscribeWarpStart', () => {
     const cb = jest.fn();
     const unsub = subscribeWarpStart(cb);
     unsub();
-    triggerCrossing(1, 2);
+    triggerCrossing(2, 2, 1, 2);
     expect(cb).not.toHaveBeenCalled();
   });
 
@@ -80,9 +83,18 @@ describe('subscribeWarpStart', () => {
     const complete = jest.fn();
     subscribeWarpSectorAdvance(advance);
     subscribeWarpComplete(complete);
-    triggerCrossing(2, 2);
+    triggerCrossing(1, 2, 2, 2);
     expect(advance).not.toHaveBeenCalled();
     expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('passes correct origin and destination coordinates separately', () => {
+    const received: number[][] = [];
+    subscribeWarpStart((fromCol, fromRow, toCol, toRow) => {
+      received.push([fromCol, fromRow, toCol, toRow]);
+    });
+    triggerCrossing(0, 2, 4, 2); // wrapping left: from [0,2] to [4,2]
+    expect(received).toEqual([[0, 2, 4, 2]]);
   });
 });
 
@@ -90,19 +102,19 @@ describe('subscribeWarpStart', () => {
 
 describe('getCurrentWarpPhase after triggerCrossing', () => {
   it('is ENTRY immediately after triggerCrossing', () => {
-    triggerCrossing(1, 0);
+    triggerCrossing(2, 2, 1, 0);
     expect(getCurrentWarpPhase()).toBe(WarpPhase.ENTRY);
   });
 
   it('is TUNNEL after ENTRY_MS elapses', () => {
-    triggerCrossing(1, 0);
+    triggerCrossing(2, 2, 1, 0);
     jest.advanceTimersByTime(WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY]);
     // Still before the advance fires (ENTRY + TUNNEL not yet elapsed)
     expect(getCurrentWarpPhase()).toBe(WarpPhase.TUNNEL);
   });
 
   it('is EXIT after advance fires', () => {
-    triggerCrossing(2, 3);
+    triggerCrossing(2, 2, 2, 3);
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
       WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL];
@@ -111,7 +123,7 @@ describe('getCurrentWarpPhase after triggerCrossing', () => {
   });
 
   it('is IDLE after total duration elapses', () => {
-    triggerCrossing(0, 4);
+    triggerCrossing(2, 2, 0, 4);
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(getCurrentWarpPhase()).toBe(WarpPhase.IDLE);
   });
@@ -125,14 +137,53 @@ describe('isWarpActive', () => {
   });
 
   it('is true immediately after triggerCrossing', () => {
-    triggerCrossing(3, 3);
+    triggerCrossing(2, 2, 3, 3);
     expect(isWarpActive()).toBe(true);
   });
 
   it('is false after total duration', () => {
-    triggerCrossing(3, 3);
+    triggerCrossing(2, 2, 3, 3);
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(isWarpActive()).toBe(false);
+  });
+});
+
+// ─── getOriginSector ──────────────────────────────────────────────────────────
+
+describe('getOriginSector', () => {
+  it('returns null when IDLE', () => {
+    expect(getOriginSector()).toBeNull();
+  });
+
+  it('returns [fromCol, fromRow] immediately after triggerCrossing', () => {
+    triggerCrossing(1, 3, 2, 3);
+    expect(getOriginSector()).toEqual([1, 3]);
+  });
+
+  it('tracks a different origin from the destination', () => {
+    triggerCrossing(0, 2, 4, 2); // wrapped left crossing
+    expect(getOriginSector()).toEqual([0, 2]);
+    expect(getPendingSector()).toEqual([4, 2]);
+  });
+
+  it('updates origin on rapid re-trigger', () => {
+    triggerCrossing(2, 2, 3, 2);
+    jest.advanceTimersByTime(50);
+    triggerCrossing(3, 2, 4, 2); // new crossing from new origin
+    expect(getOriginSector()).toEqual([3, 2]);
+    expect(getPendingSector()).toEqual([4, 2]);
+  });
+
+  it('returns null after transition completes', () => {
+    triggerCrossing(2, 2, 3, 2);
+    jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
+    expect(getOriginSector()).toBeNull();
+  });
+
+  it('returns null after cancelWarp', () => {
+    triggerCrossing(0, 0, 1, 0);
+    cancelWarp();
+    expect(getOriginSector()).toBeNull();
   });
 });
 
@@ -144,12 +195,12 @@ describe('getPendingSector', () => {
   });
 
   it('returns [col, row] during transition', () => {
-    triggerCrossing(4, 2);
+    triggerCrossing(2, 2, 4, 2);
     expect(getPendingSector()).toEqual([4, 2]);
   });
 
   it('returns null after transition completes', () => {
-    triggerCrossing(4, 2);
+    triggerCrossing(2, 2, 4, 2);
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(getPendingSector()).toBeNull();
   });
@@ -161,7 +212,7 @@ describe('subscribeWarpSectorAdvance', () => {
   it('does not fire before advance delay', () => {
     const cb = jest.fn();
     subscribeWarpSectorAdvance(cb);
-    triggerCrossing(1, 3);
+    triggerCrossing(2, 2, 1, 3);
 
     // Advance by ENTRY_MS — still in TUNNEL, not yet fired
     jest.advanceTimersByTime(WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY]);
@@ -171,7 +222,7 @@ describe('subscribeWarpSectorAdvance', () => {
   it('fires at ENTRY + TUNNEL boundary', () => {
     const cb = jest.fn();
     subscribeWarpSectorAdvance(cb);
-    triggerCrossing(1, 3);
+    triggerCrossing(2, 2, 1, 3);
 
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
@@ -185,7 +236,7 @@ describe('subscribeWarpSectorAdvance', () => {
   it('fires with the correct sector coordinates', () => {
     const cb = jest.fn();
     subscribeWarpSectorAdvance(cb);
-    triggerCrossing(0, 4);
+    triggerCrossing(2, 2, 0, 4);
 
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
@@ -199,7 +250,7 @@ describe('subscribeWarpSectorAdvance', () => {
     const cb = jest.fn();
     const unsub = subscribeWarpSectorAdvance(cb);
     unsub();
-    triggerCrossing(2, 2);
+    triggerCrossing(2, 2, 2, 2);
 
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(cb).not.toHaveBeenCalled();
@@ -210,7 +261,7 @@ describe('subscribeWarpSectorAdvance', () => {
     const b = jest.fn();
     subscribeWarpSectorAdvance(a);
     subscribeWarpSectorAdvance(b);
-    triggerCrossing(3, 0);
+    triggerCrossing(2, 2, 3, 0);
 
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
@@ -228,7 +279,7 @@ describe('subscribeWarpComplete', () => {
   it('fires after total duration', () => {
     const cb = jest.fn();
     subscribeWarpComplete(cb);
-    triggerCrossing(2, 1);
+    triggerCrossing(2, 2, 2, 1);
 
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(cb).toHaveBeenCalledTimes(1);
@@ -238,7 +289,7 @@ describe('subscribeWarpComplete', () => {
   it('does not fire before total duration', () => {
     const cb = jest.fn();
     subscribeWarpComplete(cb);
-    triggerCrossing(2, 1);
+    triggerCrossing(2, 2, 2, 1);
 
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
@@ -251,7 +302,7 @@ describe('subscribeWarpComplete', () => {
     const cb = jest.fn();
     const unsub = subscribeWarpComplete(cb);
     unsub();
-    triggerCrossing(0, 0);
+    triggerCrossing(2, 2, 0, 0);
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(cb).not.toHaveBeenCalled();
   });
@@ -264,9 +315,9 @@ describe('rapid re-trigger', () => {
     const cb = jest.fn();
     subscribeWarpSectorAdvance(cb);
 
-    triggerCrossing(1, 0);
+    triggerCrossing(2, 2, 1, 0);
     jest.advanceTimersByTime(100); // partial ENTRY
-    triggerCrossing(2, 0); // re-trigger before advance fired
+    triggerCrossing(1, 0, 2, 0); // re-trigger before advance fired
 
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
@@ -278,23 +329,25 @@ describe('rapid re-trigger', () => {
     expect(cb).toHaveBeenCalledWith(2, 0);
   });
 
-  it('fires start callback for each trigger', () => {
+  it('fires start callback for each trigger with correct origin+dest', () => {
     const startCb = jest.fn();
     subscribeWarpStart(startCb);
 
-    triggerCrossing(0, 1);
-    triggerCrossing(1, 1);
+    triggerCrossing(2, 2, 0, 1);
+    triggerCrossing(0, 1, 1, 1);
 
     expect(startCb).toHaveBeenCalledTimes(2);
+    expect(startCb).toHaveBeenNthCalledWith(1, 2, 2, 0, 1);
+    expect(startCb).toHaveBeenNthCalledWith(2, 0, 1, 1, 1);
   });
 
   it('complete fires with final sector after re-trigger', () => {
     const complete = jest.fn();
     subscribeWarpComplete(complete);
 
-    triggerCrossing(0, 0);
+    triggerCrossing(2, 2, 0, 0);
     jest.advanceTimersByTime(50); // partial
-    triggerCrossing(4, 4); // re-trigger
+    triggerCrossing(0, 0, 4, 4); // re-trigger
 
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
 
@@ -308,7 +361,7 @@ describe('rapid re-trigger', () => {
 
 describe('cancelWarp', () => {
   it('returns to IDLE immediately', () => {
-    triggerCrossing(1, 1);
+    triggerCrossing(2, 2, 1, 1);
     cancelWarp();
     expect(getCurrentWarpPhase()).toBe(WarpPhase.IDLE);
     expect(isWarpActive()).toBe(false);
@@ -317,7 +370,7 @@ describe('cancelWarp', () => {
   it('does NOT fire advance callback', () => {
     const advance = jest.fn();
     subscribeWarpSectorAdvance(advance);
-    triggerCrossing(2, 2);
+    triggerCrossing(2, 2, 2, 2);
     cancelWarp();
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(advance).not.toHaveBeenCalled();
@@ -326,16 +379,22 @@ describe('cancelWarp', () => {
   it('does NOT fire complete callback', () => {
     const complete = jest.fn();
     subscribeWarpComplete(complete);
-    triggerCrossing(2, 2);
+    triggerCrossing(2, 2, 2, 2);
     cancelWarp();
     jest.advanceTimersByTime(WARP_TOTAL_DURATION_MS);
     expect(complete).not.toHaveBeenCalled();
   });
 
   it('clears getPendingSector', () => {
-    triggerCrossing(3, 3);
+    triggerCrossing(2, 2, 3, 3);
     cancelWarp();
     expect(getPendingSector()).toBeNull();
+  });
+
+  it('clears getOriginSector', () => {
+    triggerCrossing(2, 2, 3, 3);
+    cancelWarp();
+    expect(getOriginSector()).toBeNull();
   });
 
   it('is safe to call when already IDLE', () => {
@@ -350,7 +409,7 @@ describe('callback error isolation', () => {
     const good = jest.fn();
     subscribeWarpStart(() => { throw new Error('boom'); });
     subscribeWarpStart(good);
-    expect(() => triggerCrossing(0, 0)).not.toThrow();
+    expect(() => triggerCrossing(2, 2, 0, 0)).not.toThrow();
     expect(good).toHaveBeenCalledTimes(1);
   });
 
@@ -358,7 +417,7 @@ describe('callback error isolation', () => {
     const good = jest.fn();
     subscribeWarpSectorAdvance(() => { throw new Error('boom'); });
     subscribeWarpSectorAdvance(good);
-    triggerCrossing(0, 0);
+    triggerCrossing(2, 2, 0, 0);
 
     const advanceMs =
       WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
@@ -376,7 +435,7 @@ describe('getWarpPhaseProgress', () => {
   });
 
   it('returns value between 0 and 1 during transition', () => {
-    triggerCrossing(1, 1);
+    triggerCrossing(2, 2, 1, 1);
     jest.advanceTimersByTime(50);
     const p = getWarpPhaseProgress();
     expect(p).toBeGreaterThanOrEqual(0);

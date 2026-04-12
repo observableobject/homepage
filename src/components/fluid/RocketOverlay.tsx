@@ -761,7 +761,7 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
         const nextCol = curCol + dCol;
         const nextRow = curRow + dRow;
         emitSectorEntry(nextCol, nextRow);
-        triggerCrossing(nextCol, nextRow);
+        triggerCrossing(curCol, curRow, nextCol, nextRow);
       }
     }
 
