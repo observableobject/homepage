@@ -69,7 +69,8 @@ import { sectorPaletteFromCoords } from "@/lib/sectorPalette";
 import { HOME_SECTOR, sectorSeed, contentSectorKey } from "@/lib/sectorSeed";
 import type { ContentSectorKey } from "@/lib/sectorSeed";
 import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
-import { subscribeWarpSectorAdvance } from "@/lib/warpGridNav";
+import { subscribeWarpSectorAdvance, subscribeWarpStart, subscribeWarpComplete } from "@/lib/warpGridNav";
+import { freezeGameLoop, unfreezeGameLoop, isGameFrozen } from "@/lib/gameLoopStore";
 import { getSectorInfo } from "@/lib/sectorData";
 import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
 import { easeInOut, lerp } from "@/lib/easing";
@@ -1560,6 +1561,29 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // ── Sub-AC 3b: Game-loop freeze / unfreeze on warp events ─────────────────
+  //
+  // On warp TRIGGER  (IDLE→ENTRY): freeze physics + rocket input + fluid sim.
+  //   The rAF loops keep running so warp visual effects (WarpCanvas wormhole,
+  //   OverlayGLCanvas barrel distortion, WarpExitMaterialize flash) can render.
+  //   Only the simulation UPDATE passes (advection, pressure, dye injection) and
+  //   rocket physics integration are suppressed.
+  //
+  // On warp COMPLETE (EXIT→IDLE): unfreeze — normal simulation resumes.
+  //
+  // Both freeze / unfreeze calls are idempotent (safe if called redundantly).
+  useEffect(() => {
+    const unsubFreeze   = subscribeWarpStart(freezeGameLoop);
+    const unsubUnfreeze = subscribeWarpComplete(unfreezeGameLoop);
+    return () => {
+      unsubFreeze();
+      unsubUnfreeze();
+      // Safety: always unfreeze on component unmount so a mid-warp unmount
+      // doesn't leave the singleton in a permanently frozen state.
+      unfreezeGameLoop();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   const pointerRef = useRef({
     active: false,
     x: 0,
@@ -1754,6 +1778,14 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         micPrevRmsRef.current = smoothed;
         micRms = smoothed;
       }
+
+      // ── Sub-AC 3b: Freeze guard — skip simulation passes during warp ─────────
+      // isGameFrozen() is true between warpStart (IDLE→ENTRY) and warpComplete
+      // (EXIT→IDLE).  The rAF loop keeps running so warp visual effects (Stage 10
+      // display, wormhole canvas, post-process pipeline) continue uninterrupted.
+      // Only the simulation UPDATE passes (Stages 1–9) are suppressed — the GPU
+      // textures hold their last state and are still sampled by Stage 10.
+      if (!isGameFrozen()) {
 
       // ── Stage 1: Advect velocity ──────────────────────────────────────────
       // Sub-AC 3a: DT=1.0, VEL_DISSIPATION=0.995 → thick gas momentum retention
@@ -2784,6 +2816,8 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         }
       }
+
+      } // end if (!isGameFrozen()) — simulation stages 1–9
 
       // ── Stage 10: Display ─────────────────────────────────────────────────
       // Palette tonemapping + velocity shimmer. GPU bilinear upscale to viewport.

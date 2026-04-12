@@ -45,6 +45,7 @@ import {
   subscribeWarpStart,
   subscribeWarpSectorAdvance,
 } from "@/lib/warpGridNav";
+import { isGameFrozen } from "@/lib/gameLoopStore";
 import { useWarpTransition } from "@/hooks/useWarpTransition";
 import { WarpPhase } from "@/lib/warpPhase";
 
@@ -477,6 +478,15 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     const dt   = prev < 0 ? 1 / 60 : Math.min((now - prev) / 1000, 0.1);
     prevTimeRef.current = now;
 
+    // ── Sub-AC 3b: Freeze guard — skip physics + input during warp ───────────
+    // isGameFrozen() is true between warpStart (IDLE→ENTRY) and warpComplete
+    // (EXIT→IDLE).  Input, rotation, thrust, velocity integration, and crossing
+    // detection are all suppressed.  The SVG position/angle update below still
+    // runs so the rocket remains visible at its frozen position during the warp.
+    // Warp visual effects (scale, blur, flame) also continue — they're driven
+    // by warpPhaseRef which is updated by the separate useWarpTransition rAF.
+    if (!isGameFrozen()) {
+
     // ── Sub-AC 2b: Rotation mechanics ──────────────────────────────────
     // Consume left/right from input snapshot each frame.
     // rotateDir: -1 = CCW (left arrow), 0 = none, +1 = CW (right arrow)
@@ -771,6 +781,8 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     // during a frame where warpFrozen was just lifted.
     rocketState.x = ((rocketState.x % 1) + 1) % 1;
     rocketState.y = ((rocketState.y % 1) + 1) % 1;
+
+    } // end if (!isGameFrozen()) — physics + input block
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
