@@ -1,33 +1,44 @@
 /**
  * postProcess.ts — Offscreen scene render target + fullscreen quad composite pass.
  *
- * Implements a two-pass post-process pipeline for the fluid simulation:
+ * Implements a three-pass post-process pipeline for the fluid simulation:
  *
  *   Pass 1 — Scene render:
  *     The fluid display shader renders into an offscreen RGBA8 framebuffer
- *     (PostProcessTarget) instead of directly to the screen canvas.
+ *     (PostProcessTarget / sceneTarget) instead of directly to the screen.
  *
- *   Pass 2 — Composite:
- *     A fullscreen quad reads from the scene texture and outputs to the
- *     screen (null framebuffer).  The composite fragment shader is a
- *     passthrough by default, but is architected for effect injection:
- *     swap COMPOSITE_FRAG_SRC for any screen-space effect and recompile
- *     via createPostProcessCompositeProgram().
+ *   Pass 2 — Radial blur (warp effect):
+ *     A fullscreen quad reads from the scene texture, applies multi-sample
+ *     radial zoom blur (RADIAL_BLUR_FRAG_SRC), and writes to a second
+ *     offscreen target (blurTarget).  When u_effect = 0 this is a passthrough.
+ *
+ *   Pass 3 — Chromatic aberration + final composite:
+ *     A fullscreen quad reads from the blurred texture, splits R/G/B channels
+ *     along the radial direction (CHROMATIC_ABERRATION_FRAG_SRC), and outputs
+ *     to the screen (null framebuffer).  When u_effect = 0 this is a passthrough.
  *
  * ─── Usage pattern ────────────────────────────────────────────────────────────
  *
  *   // Init (once):
- *   const target  = createPostProcessTarget(gl, canvasW, canvasH);
- *   const program = createPostProcessCompositeProgram(gl);
- *   if (!target || !program) { ... handle failure ... }
+ *   const sceneTarget = createPostProcessTarget(gl, canvasW, canvasH);
+ *   const blurTarget  = createPostProcessTarget(gl, canvasW, canvasH);
+ *   const blurProg    = createPostProcessCompositeProgram(gl, RADIAL_BLUR_FRAG_SRC);
+ *   const chromaProg  = createPostProcessCompositeProgram(gl, CHROMATIC_ABERRATION_FRAG_SRC);
+ *   if (!sceneTarget || !blurTarget || !blurProg || !chromaProg) { ... }
  *
  *   // Per-frame:
  *   // 1. Render fluid display into the scene FBO:
- *   renderFluidDisplay(gl, displayProg, quad, dyeTex, palette, w, h,
- *                      prevPalette, blendT, target.fbo);   // ← targetFbo param
+ *   //    (bind sceneTarget.fbo before drawing the display quad)
+ *   gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.fbo);
+ *   ... draw display quad ...
  *
- *   // 2. Composite scene texture onto the screen:
- *   renderPostProcessComposite(gl, program, quad, target.texture, w, h);
+ *   // 2. Radial blur → blur FBO:
+ *   renderPostProcessToFbo(gl, blurProg, quad, sceneTarget.texture,
+ *                          blurTarget.fbo, w, h, t, warpWeight);
+ *
+ *   // 3. Chromatic aberration → screen:
+ *   renderPostProcessComposite(gl, chromaProg, quad, blurTarget.texture,
+ *                              w, h, t, warpWeight);
  *
  *   // On resize:
  *   resizePostProcessTarget(gl, target, newW, newH);
@@ -53,7 +64,18 @@
  *     3. Set u_effect ≠ 0 via renderPostProcessComposite()
  */
 
-import { SolverQuad } from "./fluidSolver";
+/**
+ * Minimal quad geometry container for the post-process fullscreen quad.
+ * Compatible with SolverQuad from fluidSolver but self-contained so postProcess.ts
+ * has no dependency on the fluid solver module.
+ *
+ * The VAO is set up with attribute `a_pos` (location resolved from the composite
+ * vertex shader), matching COMPOSITE_VERT_SRC's `in vec2 a_pos` declaration.
+ */
+export interface PostProcessQuad {
+  vao: WebGLVertexArrayObject;
+  vbo: WebGLBuffer;
+}
 
 // ─── GLSL sources ─────────────────────────────────────────────────────────────
 
@@ -242,6 +264,143 @@ void main() {
 }
 `;
 
+/**
+ * Chromatic aberration composite fragment shader — per-channel UV split.
+ *
+ * Reads from the radially-blurred scene texture (u_scene) and re-samples the
+ * R, G, and B channels at slightly different UV offsets, each offset pushed
+ * outward from screen centre along the radial direction.  The separation
+ * magnitude scales with u_effect (the warp animation weight) and the
+ * fragment's distance from screen centre, producing a prismatic lens-flare
+ * halo that appears at the warp peak and fades cleanly back to zero when
+ * u_effect returns to 0.
+ *
+ * ─── Algorithm ────────────────────────────────────────────────────────────────
+ *
+ *   centre   = vec2(0.5)               — screen centre
+ *   delta    = v_uv − centre           — radial outward vector
+ *   dist     = length(delta)           — distance from centre
+ *   dir      = normalize(delta)        — unit radial direction
+ *
+ *   aberMag  = u_effect × dist × ABER_SCALE
+ *     ↑ u_effect drives overall intensity; dist produces stronger fringing
+ *       at screen edges (physically accurate chromatic aberration shape).
+ *
+ *   uvR = v_uv + dir × aberMag         — red shifted outward (longer λ)
+ *   uvG = v_uv                         — green anchored (human visual peak)
+ *   uvB = v_uv − dir × aberMag         — blue shifted inward (shorter λ)
+ *
+ *   aberrated = vec4(tex(uvR).r, tex(uvG).g, tex(uvB).b, 1.0)
+ *   fragColor = mix(passthrough, aberrated, u_effect)
+ *
+ * ─── Design decisions ─────────────────────────────────────────────────────────
+ *
+ *   ABER_SCALE 0.04 — at u_effect=1 and dist=0.5 (screen edge), aberMag = 0.02
+ *     UV units = 2% of screen width per channel.  This produces a noticeable
+ *     prismatic halo on bright edges without smearing content into mush.
+ *
+ *   Green anchored — human luminance perception peaks at ~555 nm (green).
+ *     Anchoring green at the true UV keeps perceived brightness stable while
+ *     red and blue pull apart, exactly as in real lens barrel distortion.
+ *
+ *   R outward / B inward — mirrors real lateral chromatic aberration where
+ *     long-wavelength (red) bends less and appears at the periphery while
+ *     short-wavelength (blue) bends more toward centre.
+ *
+ *   UV clamp — prevents border wrap artefacts; clamping to edge produces a
+ *     natural "stretched horizon" look consistent with the radial blur pass.
+ *
+ *   u_effect 0→1 blend — when u_effect=0, aberMag=0 and mix() collapses to
+ *     passthrough.  This shader is a zero-cost drop-in when no warp is active.
+ *
+ * ─── Uniforms ─────────────────────────────────────────────────────────────────
+ *
+ *   u_scene   — radially-blurred scene texture from Pass 2
+ *   u_time    — elapsed seconds (declared for interface parity)
+ *   u_res     — physical pixel resolution (declared for interface parity)
+ *   u_effect  — warp blend weight [0=passthrough, 1=full aberration]
+ *
+ * ─── Usage ────────────────────────────────────────────────────────────────────
+ *
+ *   // Create a chromatic aberration composite program (once, at init):
+ *   const chromaProg = createPostProcessCompositeProgram(gl, CHROMATIC_ABERRATION_FRAG_SRC);
+ *
+ *   // During warp transition, drive u_effect from 0→1→0:
+ *   renderPostProcessToFbo(gl, blurProg, quad, sceneTex, blurTarget.fbo, w, h, t, warpT);
+ *   renderPostProcessComposite(gl, chromaProg, quad, blurTex, w, h, t, warpT);
+ */
+export const CHROMATIC_ABERRATION_FRAG_SRC = /* glsl */ `#version 300 es
+precision highp float;
+
+in  vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_scene;    // radially-blurred scene texture from Pass 2
+uniform float     u_time;     // elapsed seconds (declared for interface parity)
+uniform vec2      u_res;      // physical pixel resolution (declared for parity)
+uniform float     u_effect;   // warp blend weight [0=passthrough, 1=full aberration]
+
+// ── Tuning constant ────────────────────────────────────────────────────────────
+//
+// Maximum UV offset per channel at screen edge (dist=0.5) with u_effect=1.
+// aberMag = u_effect × dist × ABER_SCALE
+// At u_effect=1, dist=0.5: aberMag = 0.02 UV = 2% of screen width per channel.
+// Visible prismatic halo on bright detail without smearing into noise.
+const float ABER_SCALE = 0.04;
+
+void main() {
+  // ── 1. Compute radial geometry ────────────────────────────────────────────────
+  // Screen centre in UV [0,1]².
+  const vec2 centre = vec2(0.5, 0.5);
+
+  // Outward vector from screen centre to this fragment.
+  vec2  delta = v_uv - centre;
+  float dist  = length(delta);
+
+  // ── 2. Compute per-fragment aberration magnitude ──────────────────────────────
+  // Scale by u_effect (animation weight) and distance from centre so edge
+  // fragments exhibit more fringing than the core — matching real lens distortion.
+  float aberMag = u_effect * dist * ABER_SCALE;
+
+  // Normalised radial direction.  Guard against the degenerate centre pixel
+  // (dist ≈ 0) with a safe fallback to avoid NaN in the UV offsets.
+  vec2 dir = dist > 1e-5 ? delta / dist : vec2(1.0, 0.0);
+
+  // ── 3. Per-channel UV offsets ─────────────────────────────────────────────────
+  //
+  //   R — shifted outward along radial direction (red fringe on leading edge)
+  //       Long wavelength bends less in a lens; appears at periphery.
+  //
+  //   G — sampled at the exact fragment UV (green anchored for luminance stability)
+  //       Human vision is most sensitive here; keeping it stable preserves
+  //       perceived sharpness even as R and B separate.
+  //
+  //   B — shifted inward toward screen centre (blue fringe on trailing edge)
+  //       Short wavelength bends more in a lens; appears closer to centre.
+  //
+  // All UVs clamped to [0,1] to prevent edge wrap-around artefacts.
+  vec2 uvR = clamp(v_uv + dir * aberMag,        0.0, 1.0);
+  vec2 uvG = v_uv;
+  vec2 uvB = clamp(v_uv - dir * aberMag,        0.0, 1.0);
+
+  // ── 4. Sample each channel independently from the blurred scene ──────────────
+  float r = texture(u_scene, uvR).r;
+  float g = texture(u_scene, uvG).g;
+  float b = texture(u_scene, uvB).b;
+
+  // Preserve the original alpha from the unperturbed sample.
+  float a = texture(u_scene, uvG).a;
+
+  vec4 aberrated = vec4(r, g, b, a);
+
+  // ── 5. Blend passthrough ↔ aberrated by u_effect ──────────────────────────────
+  // u_effect = 0 → pure passthrough (no warp active, zero visual change)
+  // u_effect = 1 → full chromatic split (peak warp transition)
+  vec4 passthrough = texture(u_scene, v_uv);
+  fragColor = mix(passthrough, aberrated, clamp(u_effect, 0.0, 1.0));
+}
+`;
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 /**
@@ -322,6 +481,72 @@ function linkProgram(
     throw new Error(`[PostProcess] Program link error:\n${log}`);
   }
   return prog;
+}
+
+// ─── PostProcessQuad ──────────────────────────────────────────────────────────
+
+/**
+ * Creates the fullscreen triangle-pair VAO used by all composite passes.
+ *
+ * The VAO binds attribute `a_pos` (as declared in COMPOSITE_VERT_SRC) to a
+ * six-vertex two-triangle strip that covers the full clip-space [-1,1]² quad:
+ *
+ *   (-1,-1), ( 1,-1), (-1, 1)   — lower-left triangle
+ *   ( 1,-1), ( 1, 1), (-1, 1)   — upper-right triangle
+ *
+ * The attribute location is resolved from the composite vertex shader program
+ * `prog` so the VAO records the correct binding without the caller having to
+ * track location integers.
+ *
+ * @param gl   - Active WebGL2 context.
+ * @param prog - Compiled composite program (supplies `a_pos` location).
+ * @returns PostProcessQuad on success, null on GL allocation failure.
+ */
+export function createPostProcessQuad(
+  gl: WebGL2RenderingContext,
+  prog: PostProcessCompositeProgram
+): PostProcessQuad | null {
+  try {
+    const vbo = gl.createBuffer();
+    if (!vbo) throw new Error("gl.createBuffer failed");
+
+    // Two-triangle strip covering clip-space [-1,1]².
+    // Six verts (TRIANGLES primitive) to avoid index-buffer overhead.
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([
+        -1, -1,   1, -1,  -1,  1,   // lower-left triangle
+         1, -1,   1,  1,  -1,  1,   // upper-right triangle
+      ]),
+      gl.STATIC_DRAW
+    );
+
+    const vao = gl.createVertexArray();
+    if (!vao) throw new Error("gl.createVertexArray failed");
+
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(prog.aPos);
+    gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    return { vao, vbo };
+  } catch (e) {
+    console.error("[PostProcess] createPostProcessQuad failed:", e);
+    return null;
+  }
+}
+
+/**
+ * Destroys the GPU resources owned by a PostProcessQuad.
+ */
+export function destroyPostProcessQuad(
+  gl: WebGL2RenderingContext,
+  quad: PostProcessQuad
+): void {
+  gl.deleteVertexArray(quad.vao);
+  gl.deleteBuffer(quad.vbo);
 }
 
 // ─── PostProcessTarget ────────────────────────────────────────────────────────
@@ -525,6 +750,57 @@ export function destroyPostProcessCompositeProgram(
 // ─── Composite render pass ────────────────────────────────────────────────────
 
 /**
+ * Executes a composite pass rendering to an arbitrary framebuffer.
+ *
+ * Identical to renderPostProcessComposite except the output framebuffer is
+ * supplied by the caller instead of always targeting the screen (null FBO).
+ * Use this for intermediate post-process passes (e.g., the radial blur pass
+ * that writes into the blur FBO before the chromatic aberration pass reads it).
+ *
+ * @param gl           - Active WebGL2 context.
+ * @param prog         - Compiled composite program.
+ * @param quad         - Shared fullscreen quad VAO (SolverQuad from fluidSolver).
+ * @param sceneTexture - Input texture to sample (u_scene).
+ * @param targetFbo    - Framebuffer to render into, or null to render to screen.
+ * @param canvasW      - Physical pixel width  of the target framebuffer.
+ * @param canvasH      - Physical pixel height of the target framebuffer.
+ * @param elapsedSecs  - Time since page load in seconds (drives u_time).
+ * @param effectWeight - Effect blend weight [0=passthrough, 1=full].  Default 0.
+ */
+export function renderPostProcessToFbo(
+  gl: WebGL2RenderingContext,
+  prog: PostProcessCompositeProgram,
+  quad: PostProcessQuad,
+  sceneTexture: WebGLTexture,
+  targetFbo: WebGLFramebuffer | null,
+  canvasW: number,
+  canvasH: number,
+  elapsedSecs = 0.0,
+  effectWeight = 0.0
+): void {
+  // ── Output to target framebuffer ─────────────────────────────────────────
+  gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+  gl.viewport(0, 0, canvasW, canvasH);
+
+  // ── Bind composite program ───────────────────────────────────────────────
+  gl.useProgram(prog.program);
+
+  // ── Upload uniforms ──────────────────────────────────────────────────────
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
+  gl.uniform1i(prog.uScene, 0);
+
+  gl.uniform1f(prog.uTime,   elapsedSecs);
+  gl.uniform2f(prog.uRes,    canvasW, canvasH);
+  gl.uniform1f(prog.uEffect, effectWeight);
+
+  // ── Draw fullscreen quad ─────────────────────────────────────────────────
+  gl.bindVertexArray(quad.vao);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  gl.bindVertexArray(null);
+}
+
+/**
  * Executes Pass 2: composites the scene texture onto the screen.
  *
  * Binds null framebuffer (screen output), sets viewport, draws the
@@ -542,7 +818,7 @@ export function destroyPostProcessCompositeProgram(
 export function renderPostProcessComposite(
   gl: WebGL2RenderingContext,
   prog: PostProcessCompositeProgram,
-  quad: SolverQuad,
+  quad: PostProcessQuad,
   sceneTexture: WebGLTexture,
   canvasW: number,
   canvasH: number,

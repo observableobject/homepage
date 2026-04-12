@@ -75,6 +75,22 @@ import { easeInOut } from "@/lib/easing";
 import { SectorLabel } from "./SectorLabel";
 import { DockOverlay } from "./DockOverlay";
 import type { DockPhase } from "./DockOverlay";
+import {
+  RADIAL_BLUR_FRAG_SRC,
+  CHROMATIC_ABERRATION_FRAG_SRC,
+  createPostProcessTarget,
+  createPostProcessCompositeProgram,
+  createPostProcessQuad,
+  resizePostProcessTarget,
+  renderPostProcessToFbo,
+  renderPostProcessComposite,
+  destroyPostProcessTarget,
+  destroyPostProcessCompositeProgram,
+  destroyPostProcessQuad,
+  type PostProcessTarget,
+  type PostProcessCompositeProgram,
+  type PostProcessQuad,
+} from "./postProcess";
 
 // ─── WebGL utilities ──────────────────────────────────────────────────────────
 
@@ -1158,6 +1174,31 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   const stateRef = useRef<SimState | null>(null);
   const rafRef = useRef<number>(0);
   const timeRef = useRef<number>(0);
+
+  // ── AC 203 — Three-pass post-process pipeline ─────────────────────────────
+  //
+  //   Pass 1: fluid display shader → sceneTarget FBO
+  //   Pass 2: radial blur           → blurTarget FBO  (RADIAL_BLUR_FRAG_SRC)
+  //   Pass 3: chromatic aberration  → screen           (CHROMATIC_ABERRATION_FRAG_SRC)
+  //
+  // All three passes collapse to passthrough when _fluidWarpIntensity = 0,
+  // so the pipeline adds zero visual change during normal (non-warp) flight.
+  //
+  // Initialised in handleReady; resized in handleResize; destroyed on unmount.
+  /** Offscreen RGBA8 target for Pass 1 (scene capture). */
+  const ppSceneTargetRef  = useRef<PostProcessTarget | null>(null);
+  /** Offscreen RGBA8 target for Pass 2 (radial blur output). */
+  const ppBlurTargetRef   = useRef<PostProcessTarget | null>(null);
+  /** Compiled radial blur composite program (Pass 2). */
+  const ppBlurProgRef     = useRef<PostProcessCompositeProgram | null>(null);
+  /** Compiled chromatic aberration composite program (Pass 3). */
+  const ppChromaProgRef   = useRef<PostProcessCompositeProgram | null>(null);
+  /**
+   * Dedicated fullscreen quad VAO for post-process passes.
+   * Uses `a_pos` attribute name (COMPOSITE_VERT_SRC) — distinct from the
+   * simulation quad which uses `a_position`.  Created once in handleReady.
+   */
+  const ppQuadRef         = useRef<PostProcessQuad | null>(null);
   const paletteRef = useRef<PaletteIndex>(getPaletteIndex());
   const fromPaletteRef = useRef<PaletteIndex>(getPaletteIndex());
   const paletteBlendRef = useRef<number>(1);
@@ -2692,12 +2733,25 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
 
       // ── Stage 10: Display ─────────────────────────────────────────────────
       // Palette tonemapping + velocity shimmer. GPU bilinear upscale to viewport.
+      //
+      // AC 203: Three-pass post-process pipeline
+      //   Pass 1 — Render fluid display into sceneTarget FBO (not screen).
+      //   Pass 2 — Radial blur: sceneTarget.texture → blurTarget FBO.
+      //   Pass 3 — Chromatic aberration: blurTarget.texture → screen.
+      //
+      // Falls back to direct-to-screen when post-process targets unavailable.
       {
         const handle = canvasHandleRef.current;
         const screenW = handle?.width ?? simW;
         const screenH = handle?.height ?? simH;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        // ── AC 203 Pass 1: determine output FBO ───────────────────────────────
+        // If post-process pipeline is active, render display shader into the
+        // scene FBO so Passes 2/3 can read it.  Otherwise fall back to screen.
+        const sceneTarget = ppSceneTargetRef.current;
+        const outputFbo   = sceneTarget ? sceneTarget.fbo : null;
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, outputFbo);
         gl.viewport(0, 0, screenW, screenH);
 
         const prog = programs.display;
@@ -2815,6 +2869,50 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         }
 
         drawQuad(prog);
+
+        // ── AC 203 Pass 2: Radial blur — sceneTarget.texture → blurTarget FBO ──
+        // Applies multi-sample zoom blur along the radial direction, producing
+        // the "warp-speed tunnel" stretch during sector transitions.
+        // u_effect = _fluidWarpIntensity: 0 = passthrough, 1 = full blur.
+        //
+        // Pass 2 only runs when the full post-process pipeline is available.
+        // Falls back gracefully to no-op when blurTarget/blurProg are null.
+        const blurTarget  = ppBlurTargetRef.current;
+        const blurProg    = ppBlurProgRef.current;
+        const chromaProg  = ppChromaProgRef.current;
+        const ppQuad      = ppQuadRef.current;
+
+        if (sceneTarget && blurTarget && blurProg && chromaProg && ppQuad) {
+          // ── AC 203 Pass 2: Radial blur → blurTarget FBO ─────────────────
+          renderPostProcessToFbo(
+            gl,
+            blurProg,
+            ppQuad,
+            sceneTarget.texture,
+            blurTarget.fbo,
+            screenW,
+            screenH,
+            t,
+            _fluidWarpIntensity,
+          );
+
+          // ── AC 203 Pass 3: Chromatic aberration → screen ─────────────────
+          // Reads from blurTarget.texture (the radially-blurred result) and
+          // applies per-channel UV splits, then outputs to the screen canvas.
+          // u_effect drives aberration magnitude: 0 = passthrough, 1 = full split.
+          renderPostProcessComposite(
+            gl,
+            chromaProg,
+            ppQuad,
+            blurTarget.texture,
+            screenW,
+            screenH,
+            t,
+            _fluidWarpIntensity,
+          );
+        }
+        // When post-process pipeline is unavailable, drawQuad(prog) already
+        // rendered directly to screen (outputFbo = null) above — no further action.
       }
 
       rafRef.current = requestAnimationFrame(renderFrame);
@@ -2917,6 +3015,41 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       }
 
       stateRef.current = { gl, programs, quad, gpu };
+
+      // ── AC 203: Initialise three-pass post-process pipeline ───────────────────
+      //
+      // canvasW/H from handle; on first mount this matches the initial viewport.
+      // Both targets are RGBA8 at full viewport resolution — same as the canvas
+      // output buffer so Pass 3 composites at 1:1 pixel coverage with no scaling.
+      {
+        const w = handle.width  || gl.drawingBufferWidth;
+        const h = handle.height || gl.drawingBufferHeight;
+
+        const blurProg    = createPostProcessCompositeProgram(gl, RADIAL_BLUR_FRAG_SRC);
+        const chromaProg  = createPostProcessCompositeProgram(gl, CHROMATIC_ABERRATION_FRAG_SRC);
+        // createPostProcessQuad needs a compiled program to resolve a_pos location.
+        // Use the blur program (both programs share the same vertex shader / a_pos attr).
+        const ppQuad      = blurProg ? createPostProcessQuad(gl, blurProg) : null;
+        const sceneTarget = createPostProcessTarget(gl, w, h);
+        const blurTarget  = createPostProcessTarget(gl, w, h);
+
+        if (!blurProg || !chromaProg || !ppQuad || !sceneTarget || !blurTarget) {
+          // Non-fatal: fall back to direct-to-screen render; post-effects disabled.
+          console.warn("[FluidSim] Post-process pipeline init failed — effects disabled.");
+          // Clean up any partial allocations
+          if (sceneTarget) destroyPostProcessTarget(gl, sceneTarget);
+          if (blurTarget)  destroyPostProcessTarget(gl, blurTarget);
+          if (blurProg)    destroyPostProcessCompositeProgram(gl, blurProg);
+          if (chromaProg)  destroyPostProcessCompositeProgram(gl, chromaProg);
+        } else {
+          ppSceneTargetRef.current = sceneTarget;
+          ppBlurTargetRef.current  = blurTarget;
+          ppBlurProgRef.current    = blurProg;
+          ppChromaProgRef.current  = chromaProg;
+          ppQuadRef.current        = ppQuad;
+        }
+      }
+
       rafRef.current = requestAnimationFrame(renderFrame);
 
       // ── Sub-AC 7a-i: Native touch event listeners ────────────────────────
@@ -3122,6 +3255,17 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
     const state = stateRef.current;
     if (!state) return;
     state.gl.viewport(0, 0, width, height);
+
+    // ── AC 203: Resize post-process targets to match new viewport ─────────────
+    // Both scene and blur targets must match the canvas physical pixel dimensions
+    // so the Pass 2/3 fullscreen quads composite at exact 1:1 pixel coverage.
+    const gl = state.gl;
+    if (ppSceneTargetRef.current) {
+      resizePostProcessTarget(gl, ppSceneTargetRef.current, width, height);
+    }
+    if (ppBlurTargetRef.current) {
+      resizePostProcessTarget(gl, ppBlurTargetRef.current, width, height);
+    }
   }, []);
 
   // ─── Pointer interaction ──────────────────────────────────────────────────
@@ -3295,6 +3439,18 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       Object.values(programs).forEach((p) => gl.deleteProgram(p));
       destroyFluidState(gl, gpu);
       stateRef.current = null;
+
+      // ── AC 203: Destroy post-process pipeline resources ─────────────────
+      if (ppSceneTargetRef.current)  destroyPostProcessTarget(gl, ppSceneTargetRef.current);
+      if (ppBlurTargetRef.current)   destroyPostProcessTarget(gl, ppBlurTargetRef.current);
+      if (ppBlurProgRef.current)     destroyPostProcessCompositeProgram(gl, ppBlurProgRef.current);
+      if (ppChromaProgRef.current)   destroyPostProcessCompositeProgram(gl, ppChromaProgRef.current);
+      if (ppQuadRef.current)         destroyPostProcessQuad(gl, ppQuadRef.current);
+      ppSceneTargetRef.current  = null;
+      ppBlurTargetRef.current   = null;
+      ppBlurProgRef.current     = null;
+      ppChromaProgRef.current   = null;
+      ppQuadRef.current         = null;
     };
   }, []);
 
