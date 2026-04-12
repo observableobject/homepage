@@ -431,10 +431,10 @@ export interface PostProcessCompositeProgram {
   aPos: number;
   /** Uniform: scene texture sampler (sampler2D). */
   uScene: WebGLUniformLocation;
-  /** Uniform: elapsed time in seconds (float). */
-  uTime: WebGLUniformLocation;
-  /** Uniform: physical resolution vec2(width, height) (vec2). */
-  uRes: WebGLUniformLocation;
+  /** Uniform: elapsed time in seconds (float). Null when shader optimizes it away. */
+  uTime: WebGLUniformLocation | null;
+  /** Uniform: physical resolution vec2(width, height) (vec2). Null when shader optimizes it away. */
+  uRes: WebGLUniformLocation | null;
   /**
    * Uniform: effect blend weight [0=passthrough, 1=full effect] (float).
    * Set to 0.0 for the default passthrough composite.
@@ -709,11 +709,11 @@ export function createPostProcessCompositeProgram(
     const uRes    = gl.getUniformLocation(prog, "u_res");
     const uEffect = gl.getUniformLocation(prog, "u_effect");
 
-    if (!uScene || !uTime || !uRes || !uEffect) {
+    // u_scene and u_effect are required — if missing the shader is fundamentally broken.
+    // u_time and u_res are optional parity uniforms; GPU may optimize them away when unused.
+    if (!uScene || !uEffect) {
       const missing = [
         !uScene  && "u_scene",
-        !uTime   && "u_time",
-        !uRes    && "u_res",
         !uEffect && "u_effect",
       ]
         .filter(Boolean)
@@ -790,8 +790,8 @@ export function renderPostProcessToFbo(
   gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
   gl.uniform1i(prog.uScene, 0);
 
-  gl.uniform1f(prog.uTime,   elapsedSecs);
-  gl.uniform2f(prog.uRes,    canvasW, canvasH);
+  if (prog.uTime !== null) gl.uniform1f(prog.uTime, elapsedSecs);
+  if (prog.uRes  !== null) gl.uniform2f(prog.uRes,  canvasW, canvasH);
   gl.uniform1f(prog.uEffect, effectWeight);
 
   // ── Draw fullscreen quad ─────────────────────────────────────────────────
@@ -837,8 +837,8 @@ export function renderPostProcessComposite(
   gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
   gl.uniform1i(prog.uScene, 0);
 
-  gl.uniform1f(prog.uTime,   elapsedSecs);
-  gl.uniform2f(prog.uRes,    canvasW, canvasH);
+  if (prog.uTime !== null) gl.uniform1f(prog.uTime, elapsedSecs);
+  if (prog.uRes  !== null) gl.uniform2f(prog.uRes,  canvasW, canvasH);
   gl.uniform1f(prog.uEffect, effectWeight);
 
   // ── Draw fullscreen quad ─────────────────────────────────────────────────
