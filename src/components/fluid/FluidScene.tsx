@@ -119,7 +119,7 @@ import {
   buildFluidDissolveProgram,
   type FluidDissolveProgramHandle,
 } from "./overlayShaders";
-import { subscribeDockReady } from "@/lib/proximityStore";
+import { subscribeDockReady, suppressDockReady } from "@/lib/proximityStore";
 
 // ─── WebGL utilities ──────────────────────────────────────────────────────────
 
@@ -4478,7 +4478,7 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
           animation (docked → undocking) rather than jumping straight to idle. */}
       <DockOverlay
         phase={dockPhase}
-        onUndockRequest={() => setDockPhase("undocking")}
+        onUndockRequest={() => { suppressDockReady(1500); setDockPhase("undocking"); }}
         onPhaseTransitionEnd={(completedPhase) => {
           if (completedPhase === "docking")   setDockPhase("docked");
           if (completedPhase === "undocking") setDockPhase("idle");

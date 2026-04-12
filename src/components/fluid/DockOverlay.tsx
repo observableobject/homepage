@@ -120,6 +120,17 @@ export function DockOverlay({
   const phaseRef = useRef<DockPhase>(phase);
   phaseRef.current = phase;
 
+  // Escape key → undock (AC3).
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && phaseRef.current === "docked") {
+        onUndockRequest?.();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onUndockRequest]);
+
   // Idle: render nothing — zero DOM overhead while exploring free sectors.
   if (phase === "idle") return null;
 
@@ -225,43 +236,50 @@ export function DockOverlay({
         {children}
       </div>
 
-      {/* ── Undock affordance — subtle "fly back out" hint ─────────────── */}
+      {/* ── X icon top-left — primary undock affordance (AC3) ───────────── */}
       {phase === "docked" && (
         <button
           onClick={onUndockRequest}
-          aria-label="Fly back out"
+          aria-label="Close and fly back out"
           style={{
             position: "fixed",
-            bottom: "max(1.5rem, calc(env(safe-area-inset-bottom, 0px) + 1rem))",
-            left: "50%",
-            transform: "translateX(-50%)",
+            top: "max(1rem, calc(env(safe-area-inset-top, 0px) + 0.75rem))",
+            left: "max(1rem, calc(env(safe-area-inset-left, 0px) + 0.75rem))",
             zIndex: 51,
-            background: "transparent",
+            width: 36,
+            height: 36,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: `rgba(${br}, ${bgG}, ${bb}, 0.6)`,
             border: `1px solid rgba(${ar}, ${ag}, ${ab}, 0.25)`,
-            borderRadius: 20,
-            padding: "0.35rem 1.1rem",
-            color: `rgba(${ar}, ${ag}, ${ab}, 0.45)`,
-            fontFamily: "ui-monospace, 'SF Mono', 'Cascadia Code', monospace",
-            fontSize: "0.55rem",
-            letterSpacing: "0.3em",
-            textTransform: "uppercase",
+            borderRadius: "50%",
+            color: `rgba(${ar}, ${ag}, ${ab}, 0.55)`,
             cursor: "pointer",
             pointerEvents: "auto",
-            transition: "color 0.2s ease, border-color 0.2s ease",
+            transition: "color 0.15s ease, border-color 0.15s ease, background 0.15s ease",
             WebkitTapHighlightColor: "transparent",
+            backdropFilter: "blur(4px)",
+            WebkitBackdropFilter: "blur(4px)",
           }}
           onMouseEnter={(e) => {
             const btn = e.currentTarget;
-            btn.style.color = `rgba(${ar}, ${ag}, ${ab}, 0.75)`;
-            btn.style.borderColor = `rgba(${ar}, ${ag}, ${ab}, 0.50)`;
+            btn.style.color = `rgba(${ar}, ${ag}, ${ab}, 0.9)`;
+            btn.style.borderColor = `rgba(${ar}, ${ag}, ${ab}, 0.5)`;
+            btn.style.background = `rgba(${br}, ${bgG}, ${bb}, 0.85)`;
           }}
           onMouseLeave={(e) => {
             const btn = e.currentTarget;
-            btn.style.color = `rgba(${ar}, ${ag}, ${ab}, 0.45)`;
+            btn.style.color = `rgba(${ar}, ${ag}, ${ab}, 0.55)`;
             btn.style.borderColor = `rgba(${ar}, ${ag}, ${ab}, 0.25)`;
+            btn.style.background = `rgba(${br}, ${bgG}, ${bb}, 0.6)`;
           }}
         >
-          FLY OUT ↑
+          {/* × glyph */}
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <line x1="1" y1="1" x2="13" y2="13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+            <line x1="13" y1="1" x2="1" y2="13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+          </svg>
         </button>
       )}
     </div>

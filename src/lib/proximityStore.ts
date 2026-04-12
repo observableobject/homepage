@@ -165,6 +165,29 @@ export type ProximityTickListener  = (state: ProximityTickState) => void;
 export type DockReadyListener      = (key: ContentSectorKey) => void;
 export type DockClearListener      = (key: ContentSectorKey) => void;
 
+// ─── Cooldown (undock immunity window) ─────────────────────────────────────────
+
+/**
+ * Monotonic timestamp (from `performance.now()`) after which dock-ready events
+ * are permitted again.  Set by `suppressDockReady()` on undock to prevent the
+ * rocket from immediately re-triggering the proximity zone (AC5).
+ *
+ * Defaults to 0 → no suppression active.
+ */
+let _suppressUntil = 0;
+
+/**
+ * Suppress dock-ready events for `durationMs` milliseconds.
+ *
+ * Call this immediately when the rocket undocks so the proximity trigger cannot
+ * re-catch the rocket before it has flown clear of the landmark zone.
+ *
+ * @param durationMs  Immunity window in ms.  Default: 1500 ms.
+ */
+export function suppressDockReady(durationMs = 1500): void {
+  _suppressUntil = performance.now() + durationMs;
+}
+
 // ─── Internal state ────────────────────────────────────────────────────────────
 
 /** Set of `(key, entry)` pairs derived once from LANDMARK_CONFIG. */
@@ -265,7 +288,8 @@ export function tickProximity(rx: number, ry: number): void {
 
     // Threshold-crossing events (fire once per edge, not every frame)
     const wasReady = _prevDockReady.get(key) ?? false;
-    if (dockReady && !wasReady) {
+    const suppressed = performance.now() < _suppressUntil;
+    if (dockReady && !wasReady && !suppressed) {
       _prevDockReady.set(key, true);
       _emitReady(key);
     } else if (!dockReady && wasReady) {
@@ -380,4 +404,5 @@ export function _resetProximityStore(): void {
     _prevDockReady.set(key, false);
   }
   _isMobile = false;
+  _suppressUntil = 0;
 }
