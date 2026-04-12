@@ -358,7 +358,12 @@ export function createFluidDisplayProgram(
 }
 
 /**
- * Renders the current dye texture to the screen with the active palette.
+ * Renders the current dye texture with the active palette.
+ *
+ * By default renders directly to the screen (null framebuffer). Pass
+ * `targetFbo` to redirect output into an offscreen render target — the
+ * caller is responsible for binding the target FBO's texture for any
+ * subsequent post-process composite pass.
  *
  * @param gl           - Active WebGL2 context
  * @param dp           - Compiled display program
@@ -369,6 +374,7 @@ export function createFluidDisplayProgram(
  * @param canvasH      - Canvas height in physical pixels
  * @param prevPalette  - Previous palette (FROM state, for cross-fade)
  * @param blendT       - Blend progress [0=prev, 1=current]
+ * @param targetFbo    - Optional offscreen framebuffer; null renders to screen
  */
 export function renderFluidDisplay(
   gl: WebGL2RenderingContext,
@@ -379,9 +385,12 @@ export function renderFluidDisplay(
   canvasW: number,
   canvasH: number,
   prevPalette: PaletteIndex = paletteIdx,
-  blendT = 1.0
+  blendT = 1.0,
+  targetFbo: WebGLFramebuffer | null = null
 ): void {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  // Bind the target framebuffer — null writes to the screen canvas,
+  // a non-null FBO redirects to an offscreen render target (post-process pass 1).
+  gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
   gl.viewport(0, 0, canvasW, canvasH);
 
   gl.useProgram(dp.program);
