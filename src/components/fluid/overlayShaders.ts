@@ -1145,3 +1145,472 @@ export function buildWarpGeometryProgram(
 
   return { program, attribs, uniforms, isWebGL2, subdivisions };
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ─── Fluid-dissolve dock/undock transition shader ─────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// The dissolve shader drives the dock/undock transition: as the rocket docks
+// into a content sector, a radial wave front expands from the rocket's UV
+// position (u_dock_origin), organically "flooding" the screen with an alpha
+// mask. The content overlay becomes visible behind the mask; the fluid
+// simulation shows through where the mask is transparent.
+//
+// ── Algorithm ────────────────────────────────────────────────────────────────
+//
+//   1. Compute aspect-corrected distance from fragment to dock origin.
+//      (Correcting for aspect ratio ensures the wave front is circular on
+//       any viewport shape, not elliptical.)
+//
+//   2. Build an organic turbulence offset using 3-octave fractional Brownian
+//      motion (fBm).  The offset is animated with u_time so the edge ripples
+//      as it expands.  Since this must compile on WebGL1 baseline (no
+//      texture-based noise), we use a simple value-noise hash.
+//
+//   3. Wave front position = u_dissolve × (maxDist + edgeHalfWidth), where
+//      maxDist is the distance from the dock origin to the farthest corner.
+//      At u_dissolve = 0 the wave front is at the origin (nothing visible);
+//      at u_dissolve = 1 the entire screen is covered.
+//
+//   4. Alpha = smoothstep(waveFront + edgeHalfWidth,
+//                         waveFront - edgeHalfWidth,
+//                         dist - turbulence)
+//      — a soft threshold that ramps cleanly across the moving edge while the
+//        turbulence offset gives it an irregular, fluid-like boundary.
+//
+//   5. Edge shimmer: a narrow luminance ring centred on the wave front.
+//      RGB = accent-like cool-white tint; alpha tapers to zero on both sides.
+//      The shimmer makes the transition feel like liquid spreading on glass.
+//
+// ── Uniforms ─────────────────────────────────────────────────────────────────
+//   u_time        — elapsed seconds (animates turbulence ripple)
+//   u_resolution  — physical canvas size (px), used for aspect correction
+//   u_progress    — alias for u_dissolve; kept for pipeline compatibility
+//   u_dock_origin — UV [0,1]² position of the rocket's dock point (wave origin)
+//   u_dissolve    — dissolve progress ∈ [0, 1]; 0 = nothing, 1 = full screen
+//
+// ── Output (premultiplied alpha) ──────────────────────────────────────────────
+//   Channels encode two superimposed layers:
+//     fill  — the filled-in region (alpha = fillAlpha, RGB ≈ 0)
+//     edge  — shimmer ring at the wave front (alpha taper, RGB = tinted white)
+//   Callers composite this over the fluid sim canvas so fluid color shows
+//   through where fillAlpha < 1 (outside the wave front).
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ─── GLSL dissolve fragment shader — WebGL2 (GLSL 300 es) ────────────────────
+
+/**
+ * Fluid-dissolve dock/undock transition — fragment shader (WebGL2 / GLSL 300 es).
+ *
+ * Produces a radial dissolve wave front that expands from `u_dock_origin` as
+ * `u_dissolve` increases from 0 to 1.  The output alpha mask is used to
+ * composite the content overlay over the underlying fluid simulation.
+ *
+ * ## Dissolve math
+ *
+ *   aspect   = u_resolution.x / u_resolution.y
+ *   delta    = (v_uv − u_dock_origin) × vec2(aspect, 1.0)
+ *   dist     = length(delta)                              // aspect-corrected
+ *   turb     = fBm(v_uv × 5.0 + u_time × 0.25) × 0.08   // organic edge noise
+ *   maxDist  = length(vec2(aspect, 1.0))                  // diagonal of UV space
+ *   waveFront= u_dissolve × (maxDist + EDGE_W)            // expanding boundary
+ *
+ *   fillAlpha = smoothstep(waveFront + EDGE_W,
+ *                          waveFront − EDGE_W,
+ *                          dist − turb)                   // filled interior
+ *
+ * ## Edge shimmer
+ *   edgeDist  = abs(dist − turb − waveFront) / EDGE_W    // normalised edge proximity
+ *   edgeAlpha = (1.0 − clamp(edgeDist, 0.0, 1.0))²      // quadratic peak at edge
+ *   shimmer   = cool-white tint × edgeAlpha × u_dissolve × (1 − u_dissolve) × 4
+ *               (peaks at mid-transition; fades at start and end)
+ *
+ * ## Output (premultiplied alpha)
+ *   alpha  = clamp(fillAlpha + edgeAlpha × 0.35, 0.0, 1.0)
+ *   colour = shimmer (edge glow) blended over near-black fill
+ *   outColor = vec4(colour × alpha, alpha)
+ *
+ * @see DissolveUniformLocations, buildDissolveProgram
+ */
+export const DISSOLVE_FRAG_SRC_300 = /* glsl */ `#version 300 es
+precision highp float;
+
+in  vec2 v_uv;
+out vec4 outColor;
+
+// ── Standard overlay uniforms ─────────────────────────────────────────────────
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform float u_progress;    // unused directly; u_dissolve is the primary control
+
+// ── Dissolve-specific uniforms ────────────────────────────────────────────────
+/** Wave-front origin in UV [0,1]² space — the rocket's dock position. */
+uniform vec2  u_dock_origin;
+/** Dissolve progress ∈ [0.0, 1.0].  0 = origin point; 1 = full screen covered. */
+uniform float u_dissolve;
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+// Half-width of the soft edge band in aspect-corrected UV space.
+const float EDGE_W = 0.055;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Value noise helpers — deterministic hash, no texture required.
+// Identical across WebGL1 / WebGL2 variants so behaviour is consistent.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Hash a 2-D lattice point to a pseudo-random float in [0, 1].
+float _hash(vec2 p) {
+  p  = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+// Smooth value noise — bilinear interpolation of hashed lattice corners.
+float _vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  // Smoothstep for C¹ continuity at lattice boundaries.
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(_hash(i),                 _hash(i + vec2(1.0, 0.0)), f.x),
+    mix(_hash(i + vec2(0.0, 1.0)), _hash(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+// 3-octave fBm — gives organic cloud-like turbulence.
+// Each octave doubles frequency and halves amplitude.
+float _fbm(vec2 p) {
+  float v  = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 3; i++) {
+    v  += amp * _vnoise(p);
+    p  *= 2.0;
+    p  += vec2(5.2 * float(i+1), 1.3 * float(i+1));  // lattice offset per octave
+    amp *= 0.5;
+  }
+  return v;  // ∈ [0, ~0.875]; normalised enough for our use
+}
+
+void main() {
+  // ── 1. Aspect-corrected distance from dock origin ─────────────────────────
+  float aspect = u_resolution.x / u_resolution.y;
+  vec2  delta  = (v_uv - u_dock_origin) * vec2(aspect, 1.0);
+  float dist   = length(delta);
+
+  // ── 2. Organic turbulence at the edge ────────────────────────────────────
+  // Slow animation so the ripple moves visibly but not distractingly.
+  // Turbulence strength (0.08) keeps the edge within ~1 EDGE_W of the front.
+  float turb = (_fbm(v_uv * 5.0 + u_time * 0.22) - 0.5) * 0.08;
+
+  // ── 3. Wave-front position ────────────────────────────────────────────────
+  // maxDist: the farthest corner of the screen in aspect-corrected UV space.
+  // Adding EDGE_W ensures the edge fully exits the screen at u_dissolve = 1.
+  float maxDist   = length(vec2(aspect, 1.0));
+  float waveFront = u_dissolve * (maxDist + EDGE_W);
+
+  // Effective distance after turbulence offset.
+  float distTurb = dist - turb;
+
+  // ── 4. Fill alpha — filled interior of the dissolve wave front ───────────
+  // smoothstep ramps from 0 (outside the front) to 1 (inside).
+  float fillAlpha = smoothstep(
+    waveFront + EDGE_W,   // outer edge of soft band → 0 here
+    waveFront - EDGE_W,   // inner edge of soft band → 1 here
+    distTurb
+  );
+
+  // ── 5. Edge shimmer ───────────────────────────────────────────────────────
+  // Quadratic peak centred on the wave front — bright at waveFront, 0 at ±EDGE_W.
+  float edgeProx  = abs(distTurb - waveFront) / EDGE_W;   // 0 at front, 1 at band edge
+  float edgeAlpha = (1.0 - clamp(edgeProx, 0.0, 1.0));
+  edgeAlpha       = edgeAlpha * edgeAlpha;                  // sharpen peak slightly
+
+  // Shimmer peaks at mid-transition (u_dissolve ≈ 0.5) and fades at the ends.
+  float shimmerStr = edgeAlpha * u_dissolve * (1.0 - u_dissolve) * 4.0;
+  shimmerStr       = clamp(shimmerStr, 0.0, 1.0);
+
+  // Cool-white shimmer tint — reinforces the fluid/liquid spread aesthetic.
+  vec3 shimmerCol = vec3(0.80, 0.92, 1.00) * shimmerStr;
+
+  // ── 6. Composite fill + shimmer ───────────────────────────────────────────
+  float totalAlpha = clamp(fillAlpha + edgeAlpha * 0.35, 0.0, 1.0);
+
+  // RGB: shimmer glow at edge; near-black fill behind (content overlay shows through).
+  // Using a very dark tint lets the content overlay drive the final colour.
+  vec3 colour = shimmerCol + vec3(0.01, 0.01, 0.02) * fillAlpha;
+
+  // Premultiplied alpha output.
+  outColor = vec4(colour * totalAlpha, totalAlpha);
+}
+`;
+
+// ─── GLSL dissolve fragment shader — WebGL1 fallback (GLSL ES 1.0) ───────────
+
+/**
+ * Fluid-dissolve dock/undock transition — fragment shader (WebGL1 / GLSL ES 1.0).
+ *
+ * Functionally identical to DISSOLVE_FRAG_SRC_300.  Uses `varying` and
+ * `gl_FragColor` required by GLSL ES 1.0 (Safari ≤ 14, older Android WebViews).
+ * The loop-unrolled fBm avoids the for-loop that some WebGL1 drivers reject.
+ *
+ * See DISSOLVE_FRAG_SRC_300 for full algorithm documentation.
+ */
+export const DISSOLVE_FRAG_SRC_100 = /* glsl */ `
+precision highp float;
+
+varying vec2 v_uv;
+
+uniform float u_time;
+uniform vec2  u_resolution;
+uniform float u_progress;
+
+uniform vec2  u_dock_origin;
+uniform float u_dissolve;
+
+const float EDGE_W = 0.055;
+
+float _hash(vec2 p) {
+  p  = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float _vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(_hash(i),                  _hash(i + vec2(1.0, 0.0)), f.x),
+    mix(_hash(i + vec2(0.0, 1.0)), _hash(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+// Loop-unrolled 3-octave fBm — avoids for-loops that some WebGL1 drivers reject.
+float _fbm(vec2 p) {
+  float v = 0.0;
+  v += 0.500 * _vnoise(p);
+  p  = p * 2.0 + vec2(5.2, 1.3);
+  v += 0.250 * _vnoise(p);
+  p  = p * 2.0 + vec2(10.4, 2.6);
+  v += 0.125 * _vnoise(p);
+  return v;
+}
+
+void main() {
+  float aspect = u_resolution.x / u_resolution.y;
+  vec2  delta  = (v_uv - u_dock_origin) * vec2(aspect, 1.0);
+  float dist   = length(delta);
+
+  float turb = (_fbm(v_uv * 5.0 + u_time * 0.22) - 0.5) * 0.08;
+
+  float maxDist   = length(vec2(aspect, 1.0));
+  float waveFront = u_dissolve * (maxDist + EDGE_W);
+  float distTurb  = dist - turb;
+
+  float fillAlpha = smoothstep(
+    waveFront + EDGE_W,
+    waveFront - EDGE_W,
+    distTurb
+  );
+
+  float edgeProx  = abs(distTurb - waveFront) / EDGE_W;
+  float edgeAlpha = (1.0 - clamp(edgeProx, 0.0, 1.0));
+  edgeAlpha       = edgeAlpha * edgeAlpha;
+
+  float shimmerStr = edgeAlpha * u_dissolve * (1.0 - u_dissolve) * 4.0;
+  shimmerStr       = clamp(shimmerStr, 0.0, 1.0);
+
+  vec3 shimmerCol  = vec3(0.80, 0.92, 1.00) * shimmerStr;
+  float totalAlpha = clamp(fillAlpha + edgeAlpha * 0.35, 0.0, 1.0);
+  vec3 colour      = shimmerCol + vec3(0.01, 0.01, 0.02) * fillAlpha;
+
+  gl_FragColor = vec4(colour * totalAlpha, totalAlpha);
+}
+`;
+
+// ─── Dissolve uniform / handle types ─────────────────────────────────────────
+
+/**
+ * Uniform locations for the fluid-dissolve dock/undock transition shader.
+ *
+ * Extends the three standard overlay uniforms with the two dissolve-specific
+ * parameters:
+ *
+ *   u_dock_origin — UV position of the rocket's dock point (wave front origin).
+ *                   Defaults to vec2(0.5, 0.5) when not set.
+ *   u_dissolve    — normalised dissolve progress ∈ [0, 1].
+ *                   0 = no dissolve (nothing covered); 1 = full screen covered.
+ *
+ * `null` for any location means the driver optimised the uniform out (valid when
+ * u_dissolve = 0 and the driver discards dead code).  Guard before setting:
+ *   `if (h.uniforms.u_dissolve !== null) gl.uniform1f(h.uniforms.u_dissolve, v);`
+ */
+export interface DissolveUniformLocations extends OverlayUniformLocations {
+  /** Wave-front origin in UV [0,1]² — the rocket's normalised screen position. */
+  u_dock_origin: WebGLUniformLocation | null;
+  /** Dissolve progress ∈ [0.0, 1.0] — controls radial wave-front extent. */
+  u_dissolve: WebGLUniformLocation | null;
+}
+
+/**
+ * Compiled dissolve shader program with pre-resolved attribute/uniform handles.
+ *
+ * Drop-in replacement for OverlayProgramHandle when the dissolve effect is
+ * active.  The extra `uniforms` interface guarantees typed access to all five
+ * uniforms (3 standard + 2 dissolve-specific) without calling
+ * `getUniformLocation` on the hot path.
+ *
+ * ## Per-frame update pattern
+ * ```ts
+ * const h = dissolveHandle;
+ * gl.useProgram(h.program);
+ * if (h.uniforms.u_time)        gl.uniform1f(h.uniforms.u_time, elapsed);
+ * if (h.uniforms.u_resolution)  gl.uniform2f(h.uniforms.u_resolution, w, ht);
+ * if (h.uniforms.u_dissolve)    gl.uniform1f(h.uniforms.u_dissolve, dissolveValue);
+ * if (h.uniforms.u_dock_origin) gl.uniform2f(h.uniforms.u_dock_origin, ox, oy);
+ * // Bind quad VBO, enable a_position, drawArrays(TRIANGLE_STRIP, 0, 4).
+ * ```
+ */
+export interface DissolveProgramHandle extends OverlayProgramHandle {
+  /** Dissolve-specific uniform locations (superset of base overlay uniforms). */
+  uniforms: DissolveUniformLocations;
+}
+
+// ─── Dissolve program builder ─────────────────────────────────────────────────
+
+/**
+ * Build the fluid-dissolve dock/undock transition shader program.
+ *
+ * Compiles DISSOLVE_FRAG_SRC_300 (WebGL2) or DISSOLVE_FRAG_SRC_100 (WebGL1)
+ * paired with the standard passthrough vertex shader, then resolves ALL five
+ * uniform locations into a {@link DissolveProgramHandle}.
+ *
+ * ## Lifecycle
+ *   1. Call once when the GL context is ready — not inside the rAF loop.
+ *   2. Each frame: `gl.useProgram(handle.program)`, then set uniforms, then draw.
+ *   3. On GL context loss: discard handle; rebuild after context restore.
+ *   4. The caller owns cleanup: `gl.deleteProgram(handle.program)` on teardown.
+ *
+ * ## Coordinate convention
+ *   `u_dock_origin` should be set to the rocket's **normalised screen UV**:
+ *     `(rocketScreenX / canvasWidth, rocketScreenY / canvasHeight)`
+ *   where (0,0) = bottom-left, (1,1) = top-right (matching the vertex shader
+ *   UV convention defined in OVERLAY_VERT_SRC_300 / _100).
+ *
+ * @param gl       - Active WebGL rendering context (WebGL2 or WebGL1).
+ * @param isWebGL2 - True for WebGL2 (GLSL 300 es); false for WebGL1 fallback.
+ * @returns DissolveProgramHandle on success, null on compile/link failure.
+ *
+ * @example
+ * ```ts
+ * const dissolve = buildDissolveProgram(gl, isWebGL2);
+ * if (!dissolve) throw new Error('Dissolve shader compile failed');
+ *
+ * // In rAF draw loop:
+ * gl.useProgram(dissolve.program);
+ * if (dissolve.uniforms.u_time)        gl.uniform1f(dissolve.uniforms.u_time, t);
+ * if (dissolve.uniforms.u_resolution)  gl.uniform2f(dissolve.uniforms.u_resolution, w, h);
+ * if (dissolve.uniforms.u_dissolve)    gl.uniform1f(dissolve.uniforms.u_dissolve, progress);
+ * if (dissolve.uniforms.u_dock_origin) gl.uniform2f(dissolve.uniforms.u_dock_origin, ox, oy);
+ * gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+ * ```
+ */
+export function buildDissolveProgram(
+  gl: WebGL2RenderingContext | WebGLRenderingContext,
+  isWebGL2: boolean
+): DissolveProgramHandle | null {
+  // ── Select GLSL sources ───────────────────────────────────────────────────
+  const vertSrc = isWebGL2 ? OVERLAY_VERT_SRC_300 : OVERLAY_VERT_SRC_100;
+  const fragSrc = isWebGL2 ? DISSOLVE_FRAG_SRC_300 : DISSOLVE_FRAG_SRC_100;
+
+  // ── Compile vertex shader ─────────────────────────────────────────────────
+  const vert = compileShader(
+    gl,
+    gl.VERTEX_SHADER,
+    vertSrc,
+    `dissolve-vert (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!vert) return null;
+
+  // ── Compile dissolve fragment shader ──────────────────────────────────────
+  const frag = compileShader(
+    gl,
+    gl.FRAGMENT_SHADER,
+    fragSrc,
+    `dissolve-frag (${isWebGL2 ? "300es" : "100"})`
+  );
+  if (!frag) {
+    gl.deleteShader(vert);
+    return null;
+  }
+
+  // ── Link program ──────────────────────────────────────────────────────────
+  const program = linkProgram(gl, vert, frag);
+
+  // Compiled shader objects not needed after link — release GPU resources.
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+
+  if (!program) return null;
+
+  // ── Resolve attribute locations ───────────────────────────────────────────
+  const attribs: OverlayAttribLocations = {
+    a_position: gl.getAttribLocation(program, "a_position"),
+  };
+
+  if (attribs.a_position === -1) {
+    console.warn(
+      "[overlayShaders] dissolve program: a_position attribute not found. " +
+      "Vertex shader must declare `in vec2 a_position` (300 es) or " +
+      "`attribute vec2 a_position` (100)."
+    );
+  }
+
+  // ── Resolve standard overlay uniforms ────────────────────────────────────
+  const baseUniforms: OverlayUniformLocations = {
+    u_time:       gl.getUniformLocation(program, "u_time"),
+    u_resolution: gl.getUniformLocation(program, "u_resolution"),
+    u_progress:   gl.getUniformLocation(program, "u_progress"),
+  };
+
+  // ── Resolve dissolve-specific uniforms ────────────────────────────────────
+  const dissolveUniforms: Omit<DissolveUniformLocations, keyof OverlayUniformLocations> = {
+    u_dock_origin: gl.getUniformLocation(program, "u_dock_origin"),
+    u_dissolve:    gl.getUniformLocation(program, "u_dissolve"),
+  };
+
+  const uniforms: DissolveUniformLocations = { ...baseUniforms, ...dissolveUniforms };
+
+  // ── Dev-mode diagnostics ──────────────────────────────────────────────────
+  if (process.env.NODE_ENV === "development") {
+    const missing = (Object.keys(uniforms) as (keyof DissolveUniformLocations)[])
+      .filter((k) => uniforms[k] === null)
+      .join(", ");
+    if (missing) {
+      // u_progress is declared but not used in the fragment body — expected to
+      // be optimised out.  Only warn if dissolve-specific uniforms are missing.
+      const criticalMissing = (["u_dock_origin", "u_dissolve"] as const)
+        .filter((k) => uniforms[k] === null)
+        .join(", ");
+      if (criticalMissing) {
+        console.warn(
+          `[overlayShaders] dissolve program: critical uniforms not active ` +
+          `(check shader compile): ${criticalMissing}`
+        );
+      } else {
+        console.debug(
+          `[overlayShaders] dissolve program: uniforms optimised out ` +
+          `(non-critical): ${missing}`
+        );
+      }
+    } else {
+      console.debug(
+        "[overlayShaders] dissolve program compiled successfully — all uniforms active."
+      );
+    }
+  }
+
+  return { program, attribs, uniforms, isWebGL2 };
+}
