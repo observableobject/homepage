@@ -51,7 +51,11 @@
  */
 
 import { useEffect, useRef } from "react";
-import { subscribeWarpStart, type WarpSectorContext } from "@/lib/warpGridNav";
+import {
+  subscribeWarpStart,
+  warpTraversalVector,
+  type WarpSectorContext,
+} from "@/lib/warpGridNav";
 import {
   WarpPhase,
   WARP_PHASE_DURATIONS_MS,
@@ -63,21 +67,16 @@ import {
 /**
  * Peak chromatic aberration channel separation in CSS pixels.
  *
- * Red channel shifts right by this amount; blue shifts left by the same.
- * Green is unshifted (anchor).  At peak (t = 1), the fringing is just
- * perceptible on high-contrast edges without obscuring the scene.
+ * Red channel shifts in the traversal direction by this amount; blue shifts
+ * in the opposite direction.  Green is unshifted (anchor).
  *
- * 4 px at 1× DPR ≈ 2 px on a retina display — a subtle but intentional split.
+ * The shift is aligned with the warp traversal vector (direction of travel)
+ * rather than always being horizontal — diagonal sector hops produce diagonal
+ * CA, rightward hops produce horizontal CA, etc.
+ *
+ * 4 px at 1× DPR ≈ 2 px on a retina display — subtle but intentional.
  */
 const CA_PEAK_PX = 4;
-
-/**
- * Vertical component of the chromatic aberration shift (CSS pixels at peak).
- *
- * A slight vertical split adds 2D lens-aberration feel beyond a pure
- * horizontal shift.  Kept small so it reads as "aberration" not "offset".
- */
-const CA_PEAK_PX_Y = 1;
 
 /**
  * CSS perspective depth for the barrel-distortion approximation (px).
@@ -95,6 +94,16 @@ const BARREL_PERSPECTIVE_PX = 500;
  * outward barrel distortion.  0.05 = 5% scale-up at peak entry progress.
  */
 const BARREL_SCALE_PEAK = 0.05;
+
+/**
+ * Maximum transform-origin offset percentage for the barrel distortion.
+ *
+ * When the traversal direction is pure horizontal or vertical, the barrel
+ * zoom origin shifts by this many percent toward the direction of travel,
+ * creating a visual "pulled toward that edge" feel.  15% is subtle at the
+ * 5% peak scale of BARREL_SCALE_PEAK.
+ */
+const BARREL_ORIGIN_OFFSET_PCT = 15;
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -177,32 +186,66 @@ export function WarpEntryDistortion({ sectorContext = null }: WarpEntryDistortio
      * Apply distortion at normalized progress t ∈ [0, 1].
      *
      * Updates:
-     *   - SVG feOffset dx/dy for R and B channels (chromatic aberration)
-     *   - html CSS transform (barrel distortion approximation)
+     *   - SVG feOffset dx/dy for R and B channels (chromatic aberration,
+     *     direction-aligned with the warp traversal vector)
+     *   - html CSS transform (barrel distortion approximation, origin offset
+     *     in the direction of travel)
      *   - html CSS filter reference to the SVG filter
+     *
+     * When `contextRef.current` is available, the chromatic aberration axis
+     * and barrel-distortion origin are aligned with the traversal direction so
+     * the effect reads as motion along the actual flight path.  When the
+     * context is null (e.g. very first tick before the React prop arrives) the
+     * effect falls back to a horizontal split — still visually correct, just
+     * not direction-personalised.
      */
     function applyEffects(t: number): void {
-      // ── Chromatic aberration: update feOffset nodes directly ────────────
-      const caX = (CA_PEAK_PX   * t).toFixed(2);
-      const caY = (CA_PEAK_PX_Y * t).toFixed(2);
+      // ── Compute normalised traversal direction from sector context ────────
+      //
+      // nx, ny ∈ [-1, 1] — unit vector along the traversal direction.
+      // Fallback: rightward (nx=1, ny=0) if context hasn't arrived yet.
+      let nx = 1;
+      let ny = 0;
+      const ctx = contextRef.current;
+      if (ctx) {
+        const { dx, dy } = warpTraversalVector(ctx);
+        const len = Math.sqrt(dx * dx + dy * dy) || 1;
+        nx = dx / len;
+        ny = dy / len;
+      }
+
+      // ── Chromatic aberration: shift R and B along the traversal vector ────
+      //
+      // Red shifts in the +direction, blue in the −direction (complementary
+      // pair). Using the same magnitude (CA_PEAK_PX) for both x and y so that
+      // diagonal hops and axis-aligned hops feel equally strong.
+      const caMag  = CA_PEAK_PX * t;
+      const caXRed = (caMag * nx).toFixed(2);
+      const caYRed = (caMag * ny).toFixed(2);
 
       const redOffset  = redOffsetRef.current;
       const blueOffset = blueOffsetRef.current;
 
       if (redOffset) {
-        redOffset.setAttribute("dx",  caX);   // red shifts right
-        redOffset.setAttribute("dy", `-${caY}`);
+        redOffset.setAttribute("dx",  caXRed);   // red: +direction
+        redOffset.setAttribute("dy",  caYRed);
       }
       if (blueOffset) {
-        blueOffset.setAttribute("dx",  `-${caX}`); // blue shifts left
-        blueOffset.setAttribute("dy", caY);
+        blueOffset.setAttribute("dx", (-caMag * nx).toFixed(2)); // blue: −direction
+        blueOffset.setAttribute("dy", (-caMag * ny).toFixed(2));
       }
 
-      // ── Barrel distortion: CSS perspective + scale on root element ──────
-      const scale = 1 + BARREL_SCALE_PEAK * t;
-      const root  = document.documentElement;
+      // ── Barrel distortion: CSS perspective + scale on root element ────────
+      //
+      // The transform-origin is shifted in the direction of travel by up to
+      // BARREL_ORIGIN_OFFSET_PCT percent, creating a "pulled toward that edge"
+      // zoom feel rather than a symmetric outward expansion from centre.
+      const scale  = 1 + BARREL_SCALE_PEAK * t;
+      const originX = 50 + nx * BARREL_ORIGIN_OFFSET_PCT * t;
+      const originY = 50 + ny * BARREL_ORIGIN_OFFSET_PCT * t;
+      const root   = document.documentElement;
 
-      root.style.transformOrigin = "50% 50%";
+      root.style.transformOrigin = `${originX.toFixed(2)}% ${originY.toFixed(2)}%`;
       root.style.transform       =
         `perspective(${BARREL_PERSPECTIVE_PX}px) scale(${scale.toFixed(4)})`;
       root.style.filter          = "url(#warp-entry-ca)";

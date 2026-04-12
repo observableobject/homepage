@@ -69,7 +69,14 @@ import { sectorPaletteFromCoords } from "@/lib/sectorPalette";
 import { HOME_SECTOR, sectorSeed, contentSectorKey } from "@/lib/sectorSeed";
 import type { ContentSectorKey } from "@/lib/sectorSeed";
 import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
-import { subscribeWarpSectorAdvance, subscribeWarpStart, subscribeWarpComplete, type WarpSectorContext } from "@/lib/warpGridNav";
+import {
+  subscribeWarpSectorAdvance,
+  subscribeWarpStart,
+  subscribeWarpComplete,
+  getActiveWarpContext,
+  warpTraversalVector,
+  type WarpSectorContext,
+} from "@/lib/warpGridNav";
 import { freezeGameLoop, unfreezeGameLoop, isGameFrozen } from "@/lib/gameLoopStore";
 import { getSectorInfo } from "@/lib/sectorData";
 import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
@@ -3047,6 +3054,16 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       //   streakMultiplier = lerp(0.5, 3.0, t)  — star trail length (warp acceleration feel)
       //   speed            = lerp(0.3, 2.5, t)  — vortex spin rate + star velocity
       //
+      // Sub-AC 3c-ii: The wormhole focal point (originX/Y) is offset toward the
+      // traversal direction derived from the active WarpSectorContext, so the
+      // vanishing point of the star-streak tunnel drifts toward the destination
+      // sector edge rather than always sitting at dead centre.
+      //
+      // A sector-coordinate label is also drawn on the WarpCanvas during the
+      // active tunnel, fading in/out with tunnel intensity.  This visually
+      // communicates the destination sector to the visitor and satisfies the
+      // "sector labels" part of Sub-AC 3c-ii.
+      //
       // The renderer is lazily initialized on the first active frame so that no
       // GPU/canvas work is done while the site is idle.
       //
@@ -3058,6 +3075,39 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
           const tunnelT = _wormholeTunnelProgress;
 
           if (tunnelT > 0.005) {
+            // ── Sub-AC 3c-ii: Compute direction-aware focal point ──────────────
+            //
+            // Read the active warp context (zero-overhead pull — no subscribe
+            // needed, the navigation state machine keeps it live for the full
+            // transition window).  Offset originX/Y by 12% toward the traversal
+            // direction so star streaks converge at the "destination" side of the
+            // viewport, reinforcing the spatial direction of the hop.
+            let wormholeOriginX = 0.5;
+            let wormholeOriginY = 0.5;
+            let warpDestLabel   = ""; // "[col,row]" or "SECTOR" for content
+
+            const activeWarpCtx = getActiveWarpContext();
+            if (activeWarpCtx) {
+              const { dx, dy } = warpTraversalVector(activeWarpCtx);
+              const vecLen = Math.sqrt(dx * dx + dy * dy) || 1;
+              const nx = dx / vecLen;
+              const ny = dy / vecLen;
+              // Focal point drifts 12% toward travel direction
+              wormholeOriginX = 0.5 + nx * 0.12;
+              wormholeOriginY = 0.5 + ny * 0.12;
+
+              // Build destination label: content-sector name takes priority,
+              // otherwise show grid coordinates.
+              const destInfo = getSectorInfo(activeWarpCtx.toCol, activeWarpCtx.toRow);
+              if (destInfo.content) {
+                warpDestLabel = destInfo.content.toUpperCase();
+              } else if (destInfo.isHome) {
+                warpDestLabel = "HOME";
+              } else {
+                warpDestLabel = `${activeWarpCtx.toCol},${activeWarpCtx.toRow}`;
+              }
+            }
+
             // ── Lazy-init renderer ─────────────────────────────────────────────
             if (!wormholeRendererRef.current) {
               wormholeRendererRef.current = createWormholeRenderer({
@@ -3068,25 +3118,57 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
                 vortex:           true,
                 vortexRings:      6,
                 color:            "#ffffff",
-                originX:          0.5,
-                originY:          0.5,
+                originX:          wormholeOriginX,
+                originY:          wormholeOriginY,
               });
             } else {
-              // ── Update renderer config from tunnel progress ─────────────────
-              // All three params scale with tunnelT so visual intensity grows
-              // and shrinks smoothly across the full ENTRY→TUNNEL→EXIT envelope.
+              // ── Update renderer config from tunnel progress + context ────────
+              // All five params update each frame so the focal point tracks the
+              // direction in real time (handles rapid re-triggers gracefully).
               wormholeRendererRef.current.setConfig({
                 intensity:        tunnelT,
                 speed:            lerp(0.3, 2.5, tunnelT),
                 streakMultiplier: lerp(0.5, 3.0, tunnelT),
+                originX:          wormholeOriginX,
+                originY:          wormholeOriginY,
               });
             }
 
             // ── Draw one frame of wormhole geometry ────────────────────────────
-            const { ctx, width, height } = warpHandle;
+            const { ctx, width, height, dpr } = warpHandle;
             if (ctx && width > 0 && height > 0) {
               ctx.clearRect(0, 0, width, height);
               wormholeRendererRef.current.draw(ctx, width, height, timestamp);
+
+              // ── Sub-AC 3c-ii: Destination sector label ─────────────────────
+              //
+              // Draw the destination sector identifier at the tunnel's focal
+              // point, fading in and out with the wormhole intensity.  The text
+              // is intentionally small and low-contrast so it reads as spatial
+              // context rather than UI chrome.
+              //
+              // Label alpha peaks at tunnelT = 1 (TUNNEL-phase maximum).  A
+              // minimum-threshold gate avoids painting nearly-invisible text on
+              // the first/last few frames.
+              if (warpDestLabel) {
+                const labelAlpha = tunnelT * 0.55; // max 55% — subtle spatial cue
+                if (labelAlpha > 0.04) {
+                  const fontSizePx = Math.round(12 * (dpr ?? 1));
+                  const cx = wormholeOriginX * width;
+                  const cy = wormholeOriginY * height;
+                  // Offset label below the focal point (16 physical px gap)
+                  const labelY = cy + 16 * (dpr ?? 1);
+
+                  ctx.save();
+                  ctx.font         = `600 ${fontSizePx}px ui-monospace, 'SF Mono', 'Cascadia Code', monospace`;
+                  ctx.textAlign    = "center";
+                  ctx.textBaseline = "top";
+                  ctx.letterSpacing = "0.25em";
+                  ctx.fillStyle    = `rgba(255,255,255,${labelAlpha.toFixed(3)})`;
+                  ctx.fillText(warpDestLabel, cx, labelY);
+                  ctx.restore();
+                }
+              }
             }
           } else if (_wormholeTunnelProgress <= 0.005 && warpHandle.ctx) {
             // Warp idle — clear the canvas so it doesn't sit on top of the sim.

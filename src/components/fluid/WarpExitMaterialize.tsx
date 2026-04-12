@@ -62,6 +62,7 @@ import { useEffect, useRef } from "react";
 import {
   subscribeWarpSectorAdvance,
   getActiveWarpContext,
+  warpTraversalVector,
   type WarpSectorContext,
 } from "@/lib/warpGridNav";
 import {
@@ -105,6 +106,21 @@ const FLASH_COLOR = "255,255,255";
  * Prevents a hard disc edge; creates a smooth, organic dissolve.
  */
 const FEATHER_FRACTION = 0.25;
+
+/**
+ * Maximum iris-centre offset as a fraction of the canvas dimension.
+ *
+ * When the traversal direction is known from the sector context, the iris
+ * opening point shifts toward the ENTRY edge — the edge where the rocket
+ * appears in the new sector (opposite of travel direction).  A shift of 0.20
+ * (20% of width/height) anchors the iris near the entry edge while still
+ * covering the full canvas as the iris radius expands.
+ *
+ * 0.0  → iris always opens from dead centre
+ * 0.20 → iris opens from the quadrant nearest the entry edge (recommended)
+ * 0.40 → iris opens from close to the edge (dramatic, may expose corners late)
+ */
+const IRIS_ENTRY_OFFSET_FRAC = 0.2;
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -183,33 +199,72 @@ export function WarpExitMaterialize({ sectorContext = null }: WarpExitMaterializ
     /**
      * Draw one frame of the radial iris-open dissolve at eased progress t ∈ [0,1].
      *
-     * @param canvas  Target canvas element (already visible, sized to viewport).
-     * @param t       Eased EXIT-phase progress: 0 = full flash, 1 = fully clear.
+     * When `warpCtx` is provided, the iris centre is shifted toward the ENTRY
+     * edge of the new sector — the edge where the rocket appears after the
+     * sector crossing.  Since the rocket enters the opposite edge to its travel
+     * direction (flying right → enters from the LEFT of the new sector), the
+     * iris anchor point is offset opposite to the traversal vector:
+     *
+     *   iris centre = canvas centre − traversal_unit × IRIS_ENTRY_OFFSET_FRAC
+     *
+     * This makes the "world opening up" effect begin where the rocket first
+     * appears, grounding the dissolve to the spacecraft's position.
+     *
+     * @param canvas   Target canvas element (already visible, sized to viewport).
+     * @param t        Eased EXIT-phase progress: 0 = full flash, 1 = fully clear.
+     * @param warpCtx  Origin/destination sector context — may be null if not yet
+     *                 available (iris falls back to canvas centre).
      */
-    function drawFrame(canvas: HTMLCanvasElement, t: number): void {
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
+    function drawFrame(canvas: HTMLCanvasElement, t: number, warpCtx: WarpSectorContext | null): void {
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) return;
 
       const w = canvas.width;
       const h = canvas.height;
 
       // Clear previous frame
-      ctx.clearRect(0, 0, w, h);
+      ctx2d.clearRect(0, 0, w, h);
 
       // ── Outer opacity fades with (1-t)² for a smooth trailing veil ────────
       const outerAlpha = FLASH_PEAK_OPACITY * Math.pow(1 - t, 2);
       if (outerAlpha < 0.004) return; // Below perception threshold — skip draw
 
+      // ── Iris centre: entry-edge offset based on traversal direction ────────
+      //
+      // The iris opens from the edge where the rocket enters the new sector.
+      // The entry edge is OPPOSITE to the travel direction:
+      //   travelling right → rocket enters from LEFT → iris offset to left
+      //   travelling down  → rocket enters from TOP  → iris offset upward
+      //
+      // Offset is applied in normalised canvas space (0 = top-left) and scales
+      // with IRIS_ENTRY_OFFSET_FRAC.  When context is null, the iris opens from
+      // dead centre (nx=0, ny=0 → zero offset).
+      let nx = 0;
+      let ny = 0;
+      if (warpCtx) {
+        const { dx, dy } = warpTraversalVector(warpCtx);
+        const len = Math.sqrt(dx * dx + dy * dy) || 1;
+        nx = dx / len;
+        ny = dy / len;
+      }
+
+      // Entry edge is opposite to travel direction: subtract the unit vector
+      const cx = w * (0.5 - nx * IRIS_ENTRY_OFFSET_FRAC);
+      const cy = h * (0.5 - ny * IRIS_ENTRY_OFFSET_FRAC);
+
       // ── Iris radius: 0 at t=0, diagonal+margin at t=1 ────────────────────
       //
-      // The "iris" is a transparent hole at the centre that expands to fill the
-      // entire canvas.  Using the viewport diagonal as the max radius ensures
-      // the hole fully clears any canvas corner regardless of aspect ratio.
-      //
-      //   diagonal = √(w² + h²)  (maximum extent from centre to any corner)
-      //   irisRadius = t × diagonal × 1.05  (5% margin beyond corners)
-      const diagonal   = Math.sqrt(w * w + h * h);
-      const irisRadius = t * diagonal * 1.05;
+      // Uses the distance from the iris centre to the farthest canvas corner so
+      // the iris fully clears the entire canvas at t = 1 regardless of the
+      // offset.  This is the maximum corner distance rather than a simple
+      // half-diagonal, ensuring no flash remnants in any corner.
+      const cornerDist = Math.max(
+        Math.sqrt(cx * cx + cy * cy),                    // top-left corner
+        Math.sqrt((w - cx) * (w - cx) + cy * cy),        // top-right
+        Math.sqrt(cx * cx + (h - cy) * (h - cy)),        // bottom-left
+        Math.sqrt((w - cx) * (w - cx) + (h - cy) * (h - cy)), // bottom-right
+      );
+      const irisRadius = t * cornerDist * 1.05; // 5% margin beyond farthest corner
 
       // Feather zone: gradient transitions over FEATHER_FRACTION of the radius
       const featherWidth = Math.max(irisRadius * FEATHER_FRACTION, 20);
@@ -219,21 +274,14 @@ export function WarpExitMaterialize({ sectorContext = null }: WarpExitMaterializ
       // ── Radial gradient: transparent inside, white outside ────────────────
       //
       // Gradient runs from innerR (transparent — the hole) to outerR (opaque).
-      // This is painted over the whole canvas, so the outer region is the
-      // uniform flash and the inner region reveals the fluid sim below.
-      //
-      // Canvas radial gradients: createRadialGradient(cx,cy,r0, cx,cy,r1)
-      //   r0 = 0 → inner point (transparent)
-      //   r1 = outerR → outer ring (opaque flash)
-      const cx = w / 2;
-      const cy = h / 2;
+      // The outer region is the uniform flash; the inner region reveals the
+      // fluid sim below.
+      const grad = ctx2d.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+      grad.addColorStop(0, `rgba(${FLASH_COLOR}, 0)`);
+      grad.addColorStop(1, `rgba(${FLASH_COLOR}, ${outerAlpha.toFixed(3)})`);
 
-      const grad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
-      grad.addColorStop(0, `rgba(${FLASH_COLOR}, 0)`);          // hole: transparent
-      grad.addColorStop(1, `rgba(${FLASH_COLOR}, ${outerAlpha.toFixed(3)})`); // flash ring
-
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
+      ctx2d.fillStyle = grad;
+      ctx2d.fillRect(0, 0, w, h);
     }
 
     /**
@@ -255,6 +303,10 @@ export function WarpExitMaterialize({ sectorContext = null }: WarpExitMaterializ
       activeRef.current = true;
       let startTime = -1;
 
+      // Capture context at animation start — contextRef is stable for the
+      // full EXIT duration so we can read it once here rather than every tick.
+      const capturedCtx = contextRef.current;
+
       const tick = (now: number): void => {
         if (!activeRef.current) return;
 
@@ -264,7 +316,7 @@ export function WarpExitMaterialize({ sectorContext = null }: WarpExitMaterializ
         const rawT    = Math.min(1, EXIT_DURATION_MS > 0 ? elapsed / EXIT_DURATION_MS : 1);
         const easedT  = EXIT_EASING(rawT);
 
-        drawFrame(canvas, easedT);
+        drawFrame(canvas, easedT, capturedCtx);
 
         if (rawT < 1) {
           rafRef.current = requestAnimationFrame(tick);

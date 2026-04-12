@@ -87,6 +87,8 @@ import {
   WARP_TOTAL_DURATION_MS,
 } from './warpPhase';
 
+import { GRID_COLS, GRID_ROWS } from './sectorSeed';
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 /**
@@ -463,6 +465,46 @@ export function subscribeWarpSectorAdvance(fn: WarpSectorAdvanceCallback): () =>
 export function subscribeWarpComplete(fn: WarpCompleteCallback): () => void {
   _completeListeners.add(fn);
   return () => _completeListeners.delete(fn);
+}
+
+// ─── Traversal vector ─────────────────────────────────────────────────────────
+
+/**
+ * Compute the shortest-path traversal vector for a warp transition.
+ *
+ * Returns the signed step count in each dimension after applying wraparound
+ * normalisation.  For example, stepping from col=4 to col=0 on a 5-wide grid
+ * is a +1 step (wrapping forward), not a −4 step.
+ *
+ * The result is the traversal direction in grid-space, NOT normalised to unit
+ * length — diagonal hops will have `|dx| = |dy| = 1` or more.  Callers that
+ * need a unit vector should normalise: `len = Math.sqrt(dx*dx + dy*dy) || 1`.
+ *
+ * @param ctx  Origin/destination context from `getActiveWarpContext()` or
+ *             a `subscribeWarpStart` callback.
+ * @returns    `{ dx, dy }` — signed grid steps, wraparound-normalised.
+ *
+ * @example
+ * const { dx, dy } = warpTraversalVector(ctx);
+ * const len = Math.sqrt(dx * dx + dy * dy) || 1;
+ * const nx  = dx / len;   // unit direction X
+ * const ny  = dy / len;   // unit direction Y
+ */
+export function warpTraversalVector(
+  ctx: WarpSectorContext,
+): { dx: number; dy: number } {
+  let dx = ctx.toCol - ctx.fromCol;
+  let dy = ctx.toRow - ctx.fromRow;
+
+  // Take the shortest path across the wraparound boundary.
+  // If the raw delta is more than half the grid width/height, wrapping the
+  // other direction is shorter.
+  if (dx >  GRID_COLS / 2) dx -= GRID_COLS;
+  if (dx < -GRID_COLS / 2) dx += GRID_COLS;
+  if (dy >  GRID_ROWS / 2) dy -= GRID_ROWS;
+  if (dy < -GRID_ROWS / 2) dy += GRID_ROWS;
+
+  return { dx, dy };
 }
 
 // ─── Test helpers (not exported to consumers) ─────────────────────────────────

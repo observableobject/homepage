@@ -14,6 +14,8 @@
  *   - Unsubscribe functions remove callbacks
  *   - Error in callback does not block remaining callbacks (dev mode guard)
  *   - isWarpActive returns false when IDLE, true during any active phase
+ *   - warpTraversalVector: correct direction for axis-aligned and diagonal hops
+ *   - warpTraversalVector: shortest-path wraparound normalisation
  */
 
 import {
@@ -27,6 +29,7 @@ import {
   getPendingSector,
   getWarpPhaseProgress,
   isWarpActive,
+  warpTraversalVector,
   __resetForTest,
 } from '../warpGridNav';
 
@@ -440,5 +443,69 @@ describe('getWarpPhaseProgress', () => {
     const p = getWarpPhaseProgress();
     expect(p).toBeGreaterThanOrEqual(0);
     expect(p).toBeLessThanOrEqual(1);
+  });
+});
+
+// ─── warpTraversalVector (Sub-AC 3c-ii) ───────────────────────────────────────
+
+describe('warpTraversalVector', () => {
+  it('returns correct direction for a rightward hop', () => {
+    const v = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 3, toRow: 2 });
+    expect(v.dx).toBe(1);
+    expect(v.dy).toBe(0);
+  });
+
+  it('returns correct direction for a leftward hop', () => {
+    const v = warpTraversalVector({ fromCol: 3, fromRow: 2, toCol: 2, toRow: 2 });
+    expect(v.dx).toBe(-1);
+    expect(v.dy).toBe(0);
+  });
+
+  it('returns correct direction for an upward hop', () => {
+    const v = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 2, toRow: 1 });
+    expect(v.dx).toBe(0);
+    expect(v.dy).toBe(-1);
+  });
+
+  it('returns correct direction for a downward hop', () => {
+    const v = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 2, toRow: 3 });
+    expect(v.dx).toBe(0);
+    expect(v.dy).toBe(1);
+  });
+
+  it('returns correct direction for a diagonal hop', () => {
+    const v = warpTraversalVector({ fromCol: 1, fromRow: 1, toCol: 2, toRow: 2 });
+    expect(v.dx).toBe(1);
+    expect(v.dy).toBe(1);
+  });
+
+  it('takes the short wraparound path: col 4→0 is +1 not -4', () => {
+    const v = warpTraversalVector({ fromCol: 4, fromRow: 2, toCol: 0, toRow: 2 });
+    expect(v.dx).toBe(1);  // +1 (wrap forward) not -4
+    expect(v.dy).toBe(0);
+  });
+
+  it('takes the short wraparound path: col 0→4 is -1 not +4', () => {
+    const v = warpTraversalVector({ fromCol: 0, fromRow: 2, toCol: 4, toRow: 2 });
+    expect(v.dx).toBe(-1); // -1 (wrap backward) not +4
+    expect(v.dy).toBe(0);
+  });
+
+  it('takes the short wraparound path: row 4→0 is +1 not -4', () => {
+    const v = warpTraversalVector({ fromCol: 2, fromRow: 4, toCol: 2, toRow: 0 });
+    expect(v.dx).toBe(0);
+    expect(v.dy).toBe(1);  // +1 (wrap down) not -4
+  });
+
+  it('takes the short wraparound path: row 0→4 is -1 not +4', () => {
+    const v = warpTraversalVector({ fromCol: 2, fromRow: 0, toCol: 2, toRow: 4 });
+    expect(v.dx).toBe(0);
+    expect(v.dy).toBe(-1); // -1 (wrap up) not +4
+  });
+
+  it('handles same-sector (zero-vector) without NaN', () => {
+    const v = warpTraversalVector({ fromCol: 2, fromRow: 2, toCol: 2, toRow: 2 });
+    expect(v.dx).toBe(0);
+    expect(v.dy).toBe(0);
   });
 });
