@@ -75,6 +75,7 @@ import { easeInOut } from "@/lib/easing";
 import { SectorLabel } from "./SectorLabel";
 import { DockOverlay } from "./DockOverlay";
 import type { DockPhase } from "./DockOverlay";
+import { WarpEntryDistortion } from "./WarpEntryDistortion";
 import {
   RADIAL_BLUR_FRAG_SRC,
   CHROMATIC_ABERRATION_FRAG_SRC,
@@ -3497,6 +3498,13 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         Future warp system will flip blockInput=true during active transitions.
       */}
       <WarpCanvas ref={warpCanvasRef} blockInput={false} />
+      {/*
+        Sub-AC 2b-ii: Viewport-level barrel distortion + chromatic aberration
+        for the ENTRY phase.  Renders a hidden SVG filter definition and drives
+        CSS transform + filter on document.documentElement during each sector
+        crossing.  Zero cost when idle.
+      */}
+      <WarpEntryDistortion />
       {/* Virtual joystick — touch-only, hidden on desktop */}
       <VirtualJoystick
         onMove={setJoystickInput}
