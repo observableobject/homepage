@@ -133,6 +133,18 @@ export interface WormholeConfig {
    * @default 0.5
    */
   originY?: number;
+
+  /**
+   * Streak length multiplier — scales the base streak length of each star.
+   *
+   * 1.0 = default length.  Increase to make stars appear as longer velocity
+   * trails (simulates acceleration into the warp tunnel).  Safe to animate
+   * per-frame via setConfig() — takes effect on the next draw call.
+   *
+   * Typical range: 0.5 (short, gentle) → 3.0 (long, intense).
+   * @default 1
+   */
+  streakMultiplier?: number;
 }
 
 // ─── Internal state types ─────────────────────────────────────────────────────
@@ -295,14 +307,15 @@ export function createWormholeRenderer(
 ): WormholeRenderer {
   // ── Resolved config ──────────────────────────────────────────────────────
   const cfg: Required<WormholeConfig> = {
-    intensity:   1,
-    speed:       1,
-    starCount:   120,
-    vortex:      true,
-    vortexRings: 6,
-    color:       "#ffffff",
-    originX:     0.5,
-    originY:     0.5,
+    intensity:        1,
+    speed:            1,
+    starCount:        120,
+    vortex:           true,
+    vortexRings:      6,
+    color:            "#ffffff",
+    originX:          0.5,
+    originY:          0.5,
+    streakMultiplier: 1,
     ...initialConfig,
   };
 
@@ -440,9 +453,11 @@ function drawStars(
     const cos   = Math.cos(star.angle);
     const sin   = Math.sin(star.angle);
 
-    // Streak length grows with radius for a perspective "acceleration" feel
+    // Streak length grows with radius for a perspective "acceleration" feel.
+    // streakMultiplier scales the base length — animate 1→3 on tunnel ramp-up
+    // to simulate increasing warp speed as the tunnel phase intensifies.
     const radiusFraction = star.radius / star.maxRadius;
-    const streakLen = star.baseLength * (0.3 + radiusFraction * 0.7);
+    const streakLen = star.baseLength * cfg.streakMultiplier * (0.3 + radiusFraction * 0.7);
 
     const tailR = Math.max(0, star.radius - streakLen);
 

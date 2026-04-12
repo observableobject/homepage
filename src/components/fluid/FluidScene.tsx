@@ -72,7 +72,11 @@ import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
 import { subscribeSectorEntry } from "@/lib/sectorTransitionStore";
 import { getSectorInfo } from "@/lib/sectorData";
 import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
-import { easeInOut } from "@/lib/easing";
+import { easeInOut, lerp } from "@/lib/easing";
+import {
+  createWormholeRenderer,
+  type WormholeRenderer,
+} from "@/lib/wormholeRenderer";
 import { SectorLabel } from "./SectorLabel";
 import { DockOverlay } from "./DockOverlay";
 import type { DockPhase } from "./DockOverlay";
@@ -1035,6 +1039,46 @@ export function getFluidWarpIntensity(): number {
   return _fluidWarpIntensity;
 }
 
+// ─── Sub-AC 2c-iii: Wormhole tunnel progress (module-level singleton) ─────────
+//
+// Normalized progress value t ∈ [0, 1] that scales the wormhole canvas renderer
+// (streaking stars + vortex mesh) drawn on the WarpCanvas overlay.
+//
+//   0.0 = warp idle — renderer is paused, canvas stays clear
+//   0.5 = mid-ramp — moderate streak length, vortex spin, overlay opacity
+//   1.0 = peak tunnel — maximum visual intensity
+//
+// Designed to be driven by the three-phase warp sequencer (ENTRY → TUNNEL → EXIT):
+//   • ENTRY phase:  progress ramps 0 → 1 as the rocket crosses the boundary
+//   • TUNNEL phase: progress held at 1 while sector params cross-fade
+//   • EXIT phase:   progress ramps 1 → 0 as the rocket arrives in the new sector
+//
+// Module-level (not React state) so the rAF render loop reads it each tick
+// without closure staleness or re-render overhead.
+
+/** Normalized wormhole visual intensity t ∈ [0, 1]. 0 = idle. */
+let _wormholeTunnelProgress: number = 0.0;
+
+/**
+ * Update the wormhole canvas renderer's tunnel progress.
+ *
+ * Call from the warp phase sequencer each rAF tick while a transition is active.
+ * Set to 0 when the transition completes to stop rendering and clear the canvas.
+ *
+ * @param progress  Normalized intensity t ∈ [0, 1].  Values outside this range
+ *                  are clamped.  0 = inactive (canvas clear), 1 = peak effect.
+ */
+export function setWormholeTunnelProgress(progress: number): void {
+  _wormholeTunnelProgress = Math.max(0, Math.min(1, progress));
+}
+
+/**
+ * Read-back — current wormhole tunnel progress (0 = idle, 1 = peak).
+ */
+export function getWormholeTunnelProgress(): number {
+  return _wormholeTunnelProgress;
+}
+
 // ─── Runtime simulation controller handle ────────────────────────────────────
 
 /**
@@ -1159,6 +1203,14 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   const warpCanvasRef   = useRef<WarpCanvasHandle>(null);
   /** Overlay GL canvas handle — full-screen WebGL overlay for shader effects (warp, dock). */
   const overlayGLRef    = useRef<OverlayGLCanvasHandle>(null);
+  /**
+   * Sub-AC 2c-iii: Wormhole geometry renderer — draws streaking stars + vortex mesh
+   * on the WarpCanvas 2D overlay.  Initialized lazily on first render; persists
+   * across frames so particle state is continuous across the tunnel animation.
+   *
+   * Config is updated per-frame via setConfig() to map _wormholeTunnelProgress → params.
+   */
+  const wormholeRendererRef = useRef<WormholeRenderer | null>(null);
   const [unsupported, setUnsupported] = useState(false);
 
   // ── AC 10: Content sector state ───────────────────────────────────────────
@@ -2917,6 +2969,66 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         }
         // When post-process pipeline is unavailable, drawQuad(prog) already
         // rendered directly to screen (outputFbo = null) above — no further action.
+      }
+
+      // ── Sub-AC 2c-iii: Wormhole canvas overlay ─────────────────────────────────
+      //
+      // Draw streaking-star + vortex-mesh geometry on the WarpCanvas 2D overlay
+      // whenever _wormholeTunnelProgress > 0 (a warp transition is active).
+      //
+      // Parameter mapping (progress t ∈ [0, 1]):
+      //   intensity        = t              — master overlay opacity
+      //   streakMultiplier = lerp(0.5, 3.0, t)  — star trail length (warp acceleration feel)
+      //   speed            = lerp(0.3, 2.5, t)  — vortex spin rate + star velocity
+      //
+      // The renderer is lazily initialized on the first active frame so that no
+      // GPU/canvas work is done while the site is idle.
+      //
+      // Clear the canvas when warp is idle (progress ≤ threshold) so the 2D canvas
+      // doesn't occlude the fluid sim between transitions.
+      {
+        const warpHandle = warpCanvasRef.current;
+        if (warpHandle) {
+          const tunnelT = _wormholeTunnelProgress;
+
+          if (tunnelT > 0.005) {
+            // ── Lazy-init renderer ─────────────────────────────────────────────
+            if (!wormholeRendererRef.current) {
+              wormholeRendererRef.current = createWormholeRenderer({
+                intensity:        tunnelT,
+                speed:            lerp(0.3, 2.5, tunnelT),
+                streakMultiplier: lerp(0.5, 3.0, tunnelT),
+                starCount:        120,
+                vortex:           true,
+                vortexRings:      6,
+                color:            "#ffffff",
+                originX:          0.5,
+                originY:          0.5,
+              });
+            } else {
+              // ── Update renderer config from tunnel progress ─────────────────
+              // All three params scale with tunnelT so visual intensity grows
+              // and shrinks smoothly across the full ENTRY→TUNNEL→EXIT envelope.
+              wormholeRendererRef.current.setConfig({
+                intensity:        tunnelT,
+                speed:            lerp(0.3, 2.5, tunnelT),
+                streakMultiplier: lerp(0.5, 3.0, tunnelT),
+              });
+            }
+
+            // ── Draw one frame of wormhole geometry ────────────────────────────
+            const { ctx, width, height } = warpHandle;
+            if (ctx && width > 0 && height > 0) {
+              ctx.clearRect(0, 0, width, height);
+              wormholeRendererRef.current.draw(ctx, width, height, timestamp);
+            }
+          } else if (_wormholeTunnelProgress <= 0.005 && warpHandle.ctx) {
+            // Warp idle — clear the canvas so it doesn't sit on top of the sim.
+            // Only clear when needed (check if canvas is already blank is skipped
+            // for simplicity — clearRect on an already-clear canvas is near-zero cost).
+            warpHandle.clear();
+          }
+        }
       }
 
       rafRef.current = requestAnimationFrame(renderFrame);
