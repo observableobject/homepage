@@ -75,8 +75,13 @@ import {
   subscribeWarpComplete,
   getActiveWarpContext,
   warpTraversalVector,
+  getCurrentWarpPhase,
+  getWarpPhaseProgress,
+  isWarpActive,
   type WarpSectorContext,
 } from "@/lib/warpGridNav";
+import { WarpPhase, WARP_PEAK_INTENSITY } from "@/lib/warpPhase";
+import { warpAnimator } from "@/lib/warpAnimator";
 import { freezeGameLoop, unfreezeGameLoop, isGameFrozen } from "@/lib/gameLoopStore";
 import { getSectorInfo } from "@/lib/sectorData";
 import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
@@ -1625,6 +1630,80 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ── Sub-AC 3c-iii: Warp intensity driving + onWarpComplete cleanup ───────────
+  //
+  // This effect wires the warp phase-state machine to the visual effect pipeline:
+  //
+  //   subscribeWarpStart
+  //     → Launches the warpAnimator entrance ramp so _fluidWarpIntensity ramps
+  //       from 0 → WARP_PEAK_INTENSITY over ENTRY_MS, driving the display-shader
+  //       warp displacement, radial-blur pass, and chromatic-aberration pass.
+  //     → Origin locked to the rocket's current UV position at crossing time.
+  //
+  //   onWarpComplete (subscribeWarpComplete)
+  //     → Snaps _fluidWarpIntensity back to 0 (no residual distortion after warp).
+  //     → Snaps _wormholeTunnelProgress back to 0 (stops wormhole canvas rendering).
+  //     → Explicitly clears the WarpCanvas 2D overlay (prevents visual bleed into
+  //       the next sector while the canvas buffer settles).
+  //     → Calls warpAnimator.cancel() to abort any in-flight intensity ramp that
+  //       hasn't yet reached zero (guards against rounding errors and timer skew).
+  //
+  // The param tweens for viscosity/turbulence are started at the TUNNEL→EXIT
+  // boundary (subscribeWarpSectorAdvance, above) and run until they converge.
+  // They are NOT snapped here — snapping while tweening would introduce a visual
+  // discontinuity.  Convergence (~300 ms after complete) is imperceptible since
+  // the EXIT flash from WarpExitMaterialize covers the transition window.
+  //
+  // _wormholeTunnelProgress is driven each rAF tick in the renderFrame loop
+  // (see the wormhole canvas block below) using getCurrentWarpPhase() /
+  // getWarpPhaseProgress() — no subscription overhead needed for per-frame updates.
+  useEffect(() => {
+    const unsubStart = subscribeWarpStart(() => {
+      // Lock origin to rocket's current UV position at crossing time.
+      // rocketState.x/y are in UV [0,1]² but Y is bottom-up (UV convention),
+      // and the warp origin uses the same UV space — no flip needed.
+      const originX = rocketState.x;
+      const originY = rocketState.y;
+      warpAnimator.animateOpen(
+        { x: originX, y: originY },
+        { peakIntensity: WARP_PEAK_INTENSITY },
+      );
+    });
+
+    const unsubComplete = subscribeWarpComplete(() => {
+      // ── 1. Cancel any in-flight intensity ramp ──────────────────────────────
+      warpAnimator.cancel();
+
+      // ── 2. Snap warp distortion shader uniforms to idle ─────────────────────
+      // setFluidWarpIntensity(0) zeros u_warp_intensity in the display fragment
+      // shader and the u_effect uniforms in the radial-blur and chromatic-
+      // aberration post-process passes — all three collapse to passthrough.
+      setFluidWarpIntensity(0.0);
+
+      // ── 3. Snap wormhole tunnel progress to idle ─────────────────────────────
+      // The renderFrame loop reads _wormholeTunnelProgress each tick; setting
+      // it to 0 here causes the very next frame to skip the wormhole draw path
+      // and hit the clear-canvas branch instead (tunnelT <= 0.005).
+      setWormholeTunnelProgress(0.0);
+
+      // ── 4. Explicitly clear the WarpCanvas ──────────────────────────────────
+      // Belt-and-suspenders: the renderFrame will also clear it on the next tick
+      // when it sees tunnelT = 0, but an explicit clear here guarantees there is
+      // no single-frame bleed of residual wormhole geometry into the new sector.
+      warpCanvasRef.current?.clear();
+    });
+
+    return () => {
+      unsubStart();
+      unsubComplete();
+      // Safety: cancel any in-flight animator on unmount to prevent runaway rAF.
+      warpAnimator.cancel();
+    };
+  // rocketState is a module-level singleton (not a React dep); warpCanvasRef is
+  // a stable ref; all other deps are module-level singletons.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const pointerRef = useRef({
     active: false,
     x: 0,
@@ -3044,6 +3123,40 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         // rendered directly to screen (outputFbo = null) above — no further action.
       }
 
+      // ── Sub-AC 3c-iii: Drive _wormholeTunnelProgress from warp phase state ─────
+      //
+      // The wormhole canvas renderer reads _wormholeTunnelProgress each tick.
+      // Here we compute it from the live warp phase + progress using the same
+      // three-phase model as the display-shader warp:
+      //
+      //   ENTRY  (0→1):  progress ramps 0 → 1 as rocket crosses the boundary
+      //   TUNNEL (hold): progress held at 1.0 while sector params cross-fade
+      //   EXIT   (1→0):  progress ramps 1 → 0 as the new sector materialises
+      //   IDLE   (0):    no warp active — canvas will be cleared this frame
+      //
+      // Computing this in the renderFrame (not via subscription) is intentional:
+      //   - Subscriptions are one-shot events (fire at phase boundaries only).
+      //   - We need a per-frame smooth value that tracks the ramp shape.
+      //   - getCurrentWarpPhase() + getWarpPhaseProgress() are zero-overhead
+      //     module-level reads — no React state, no subscription overhead.
+      {
+        if (isWarpActive()) {
+          const phase    = getCurrentWarpPhase();
+          const progress = getWarpPhaseProgress();
+          let tunnelT = 0;
+          if (phase === WarpPhase.ENTRY)  tunnelT = progress;        // 0 → 1
+          else if (phase === WarpPhase.TUNNEL) tunnelT = 1.0;        // hold at peak
+          else if (phase === WarpPhase.EXIT)   tunnelT = 1.0 - progress; // 1 → 0
+          setWormholeTunnelProgress(Math.max(0, Math.min(1, tunnelT)));
+        } else if (_wormholeTunnelProgress > 0) {
+          // Warp just completed — snap to 0 in the next idle frame.
+          // The onWarpComplete handler also calls setWormholeTunnelProgress(0),
+          // but setting it here as well ensures zero-latency cleanup even if
+          // the subscription fires slightly after the first post-warp frame.
+          setWormholeTunnelProgress(0.0);
+        }
+      }
+
       // ── Sub-AC 2c-iii: Wormhole canvas overlay ─────────────────────────────────
       //
       // Draw streaking-star + vortex-mesh geometry on the WarpCanvas 2D overlay
@@ -3757,10 +3870,11 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       {/*
         WarpCanvas — full-screen 2D canvas for hyperspace warp transitions.
         z-index 30: above rocket (10) and sector label (25), below dock overlay (50).
-        blockInput=false by default → pass-through, fluid sim receives all events.
-        Future warp system will flip blockInput=true during active transitions.
+        Sub-AC 3c-iii: blockInput is true while warpSectorContext is non-null
+        (i.e. during the full ENTRY+TUNNEL+EXIT window) so stray taps/clicks
+        cannot interrupt the warp animation or inject spurious fluid forces.
       */}
-      <WarpCanvas ref={warpCanvasRef} blockInput={false} />
+      <WarpCanvas ref={warpCanvasRef} blockInput={warpSectorContext !== null} />
       {/*
         Sub-AC 2c-i: Full-screen WebGL overlay canvas for shader-based effects.
         z-index 28: above sector label (25) and rocket SVG (10), below 2D
