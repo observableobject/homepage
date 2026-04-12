@@ -39,10 +39,14 @@ import {
 import {
   emitSectorEntry,
   getCurrentSector,
-  subscribeSectorEntry,
 } from "@/lib/sectorTransitionStore";
+import {
+  triggerCrossing,
+  subscribeWarpStart,
+  subscribeWarpSectorAdvance,
+} from "@/lib/warpGridNav";
 import { useWarpTransition } from "@/hooks/useWarpTransition";
-import { WarpPhase, WARP_PHASE_DURATIONS_MS } from "@/lib/warpPhase";
+import { WarpPhase } from "@/lib/warpPhase";
 
 /** Two-pi — used for modulo-free angle wrapping. */
 const TWO_PI = Math.PI * 2;
@@ -388,43 +392,43 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
     warpStartRef.current    = warp.start;
   });
 
-  // ── Sub-AC 2b-i + 2d-ii: Sector crossing → warp entry + re-entry snap ────
-  // Subscribe to sector-entry events (emitted by this component's rAF tick
-  // when the toroidal wrap fires).
+  // ── Sub-AC 2d-iii: Warp phase-state machine subscriptions ────────────────
   //
-  // Two things happen per sector crossing:
-  //   1. Warp ENTRY → TUNNEL → EXIT sequence starts (Sub-AC 2b-i).
-  //   2. A timer fires at ENTRY_MS + TUNNEL_MS to unfreeze the rocket position
-  //      (Sub-AC 2d-ii) — see warpFrozenRef / warpEntryPosRef comments above.
+  // warpGridNav.triggerCrossing() is called at physical crossing (in the rAF
+  // loop below).  Here we subscribe to its two phase-boundary events:
   //
-  // warpStartRef is always current — safe to call from a stable callback
-  // (empty dependency array is intentional).
+  //   subscribeWarpStart       → fires at crossing (IDLE→ENTRY)
+  //                               → start the rAF warp animation sequence
+  //
+  //   subscribeWarpSectorAdvance → fires at TUNNEL→EXIT boundary
+  //                               → unfreeze rocket position (Sub-AC 2d-ii)
+  //                               → materialize effect plays automatically
+  //                                 (WarpExitMaterialize also subscribes)
+  //
+  // This replaces the previous subscribeSectorEntry + manual setTimeout pattern
+  // with a clean phase-aligned state machine.
+  //
+  // warpStartRef is always current — safe to call from a stable closure.
   useEffect(() => {
-    const unsub = subscribeSectorEntry(() => {
-      // 1. Start warp animation sequence
+    // IDLE→ENTRY: start warp animation sequence
+    const unsubStart = subscribeWarpStart(() => {
       warpStartRef.current();
+    });
 
-      // 2. Sub-AC 2d-ii: clear any in-flight unfreeze timer and schedule a new one.
-      //    Delay = ENTRY duration + TUNNEL duration — this is the exact moment the
-      //    EXIT phase begins, when WarpExitMaterialize fires its white flash.
-      //    At that instant we lift the position freeze: the rocket is already at the
-      //    entry edge (pinned by warpFrozenRef), and the iris-open will reveal it there.
+    // TUNNEL→EXIT: unfreeze rocket position — sector has officially advanced
+    const unsubAdvance = subscribeWarpSectorAdvance(() => {
+      warpFrozenRef.current   = false;
+      warpEntryPosRef.current = null;
       if (warpSnapTimerRef.current !== null) {
         clearTimeout(warpSnapTimerRef.current);
-      }
-      const exitDelayMs =
-        WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
-        WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL];
-
-      warpSnapTimerRef.current = setTimeout(() => {
-        warpFrozenRef.current   = false;
-        warpEntryPosRef.current = null;
         warpSnapTimerRef.current = null;
-      }, exitDelayMs);
+      }
     });
+
     return () => {
-      unsub();
-      // Cancel pending unfreeze timer on unmount
+      unsubStart();
+      unsubAdvance();
+      // Cancel any residual timer (guard against unmount mid-transition)
       if (warpSnapTimerRef.current !== null) {
         clearTimeout(warpSnapTimerRef.current);
         warpSnapTimerRef.current = null;
@@ -741,7 +745,23 @@ export function RocketOverlay(_props: RocketOverlayProps = {}) {
         warpEntryPosRef.current = { x: entryX, y: entryY };
         warpFrozenRef.current   = true;
 
-        emitSectorEntry(curCol + dCol, curRow + dRow);
+        // ── Sub-AC 2d-iii: Two-step sector advance ──────────────────────
+        //
+        // emitSectorEntry:  advances getCurrentSector() immediately so the
+        //   next crossing-detection frame uses the correct reference sector.
+        //   This fires sectorTransitionStore subscribers (WarpEntryDistortion).
+        //
+        // triggerCrossing:  enters the warpGridNav phase-state machine.
+        //   - Fires subscribeWarpStart listeners NOW (→ warp.start())
+        //   - Fires subscribeWarpSectorAdvance listeners at TUNNEL→EXIT boundary
+        //     (→ FluidScene param tweens, SectorLabel, WarpExitMaterialize flash)
+        //
+        // Separation ensures fluid params / palette only update at the moment
+        // the EXIT iris-open reveals the new sector — not at crossing time.
+        const nextCol = curCol + dCol;
+        const nextRow = curRow + dRow;
+        emitSectorEntry(nextCol, nextRow);
+        triggerCrossing(nextCol, nextRow);
       }
     }
 

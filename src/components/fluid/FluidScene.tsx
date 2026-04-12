@@ -69,7 +69,7 @@ import { sectorPaletteFromCoords } from "@/lib/sectorPalette";
 import { HOME_SECTOR, sectorSeed, contentSectorKey } from "@/lib/sectorSeed";
 import type { ContentSectorKey } from "@/lib/sectorSeed";
 import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
-import { subscribeSectorEntry } from "@/lib/sectorTransitionStore";
+import { subscribeWarpSectorAdvance } from "@/lib/warpGridNav";
 import { getSectorInfo } from "@/lib/sectorData";
 import { FLUID_PARAM_RANGES } from "@/lib/fluidParams";
 import { easeInOut, lerp } from "@/lib/easing";
@@ -1216,7 +1216,7 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
 
   // ── AC 10: Content sector state ───────────────────────────────────────────
   // Tracks which content sector the rocket is currently in (null = home/empty).
-  // Updated synchronously in the subscribeSectorEntry callback below.
+  // Updated at the TUNNEL→EXIT boundary via subscribeWarpSectorAdvance.
   const [currentContentKey, setCurrentContentKey] = useState<ContentSectorKey | null>(
     () => contentSectorKey(HOME_SECTOR[0], HOME_SECTOR[1])
   );
@@ -1504,17 +1504,22 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
 
   // ── Sub-AC 7c-iii-b/c: Wire sector-entry events to fluid param updates ──────
   //
-  // On each sector transition, retrieve the destination sector's seed-derived
-  // viscosity and turbulence values and pass them to the fluid simulation
-  // controller as TARGET parameters via the tween layer (Sub-AC 7c-iii-c).
+  // Sub-AC 2d-iii: Sector param tweens and palette advance at the TUNNEL→EXIT
+  // boundary, not at physical crossing time.
   //
-  // Sub-AC 7c-iii-c: Instead of snapping viscosityRef / turbulenceBaseRef
-  // directly (as in the former 7c-iii-b snap implementation), each target is
-  // now delivered via startParamTween(), which:
-  //   a. Captures the current live value as the tween's `from` (handles
-  //      mid-transition cancel+restart — no discontinuities on rapid hops).
-  //   b. Sets the desired `to` value.
-  //   c. Records wall-clock startMs so the 600 ms duration is real-time.
+  // subscribeWarpSectorAdvance fires after ENTRY + TUNNEL duration has elapsed —
+  // the exact moment the WarpExitMaterialize iris-open begins.  This ensures:
+  //   a. Fluid params transition UNDER the warp tunnel (covered) and materialise
+  //      WITH the new sector, not before it.
+  //   b. SectorLabel and sector palette update in sync with the EXIT flash.
+  //   c. No visual discontinuity — the new sim state is revealed, not snapped.
+  //
+  // Note: WarpEntryDistortion subscribes to subscribeSectorEntry directly
+  // (fires at crossing time, which is correct for the ENTRY-phase CSS effects).
+  //
+  // Parameter tweening logic (Sub-AC 7c-iii-c):
+  //   startParamTween captures the CURRENT live value as `from` so rapid sector
+  //   hops restart from the in-progress interpolated value — no discontinuities.
   //
   // Parameter mapping:
   //   FluidParams.viscosity  → viscosityRef (direct — same physical domain, ν)
@@ -1523,22 +1528,15 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   // noiseMix re-mapping:
   //   FluidParams.turbulence ∈ [FLUID_PARAM_RANGES.turbulence.min, .max]
   //   → linearly scaled to [0, 1] for turbulenceBaseRef (body-force noiseMix).
-  //   Low-turbulence sectors (ε ≈ 0.10) → smooth sinusoidal Jupiter bands (0).
-  //   High-turbulence sectors (ε ≈ 0.55) → full noise-curl chaos (1).
-  //
-  // Also calls setFluidActiveSector() to keep the palette rendering in sync.
   useEffect(() => {
-    const unsub = subscribeSectorEntry((col, row) => {
+    const unsub = subscribeWarpSectorAdvance((col, row) => {
       // 1. Retrieve seed-derived fluid params for the destination sector.
       const { fluidParams } = getSectorInfo(col, row);
 
       // 2. Start viscosity tween toward the sector's ν target.
-      //    startParamTween captures current viscosityRef.current as `from`,
-      //    cancelling any in-progress tween from a previous sector transition.
       startParamTween(viscosityRef, viscosityTweenRef, Math.max(0, fluidParams.viscosity));
 
       // 3. Re-map FluidParams.turbulence (vorticity confinement ε) → noiseMix [0,1].
-      //    Linear map: min → 0 (calm bands), max → 1 (full noise-curl chaos).
       const tMin = FLUID_PARAM_RANGES.turbulence.min;
       const tMax = FLUID_PARAM_RANGES.turbulence.max;
       const noiseMixTarget = Math.max(0, Math.min(1,
@@ -1551,8 +1549,7 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
       // 5. Sync the active-sector palette to the new sector.
       setFluidActiveSector(col, row);
 
-      // 6. AC 10: Update content sector key so SectorLabel renders correctly.
-      //    contentSectorKey() returns null for home/empty sectors.
+      // 6. Update content sector key so SectorLabel renders correctly.
       setCurrentContentKey(contentSectorKey(col, row));
     });
 

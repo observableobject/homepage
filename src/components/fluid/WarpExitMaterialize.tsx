@@ -59,7 +59,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { subscribeSectorEntry } from "@/lib/sectorTransitionStore";
+import { subscribeWarpSectorAdvance } from "@/lib/warpGridNav";
 import {
   WarpPhase,
   WARP_PHASE_DURATIONS_MS,
@@ -73,15 +73,6 @@ import {
  * Sourced from the shared warp timing config so all warp components stay sync'd.
  */
 const EXIT_DURATION_MS = WARP_PHASE_DURATIONS_MS[WarpPhase.EXIT];
-
-/**
- * Delay after sector-entry event before the EXIT animation begins.
- *
- * = ENTRY duration + TUNNEL duration (the EXIT phase starts after both complete).
- */
-const EXIT_DELAY_MS =
-  WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY] +
-  WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL];
 
 /**
  * Easing function for the EXIT phase.
@@ -245,9 +236,16 @@ export function WarpExitMaterialize() {
       rafRef.current = requestAnimationFrame(tick);
     }
 
-    // ── Subscribe to sector-entry events ─────────────────────────────────────
-    const unsub = subscribeSectorEntry(() => {
-      // Cancel any previous in-flight animation or pending timer
+    // ── Sub-AC 2d-iii: Subscribe to TUNNEL→EXIT phase boundary ──────────────
+    //
+    // subscribeWarpSectorAdvance fires at the TUNNEL→EXIT boundary — the exact
+    // moment the EXIT animation should begin.  No setTimeout delay needed here;
+    // the phase-state machine in warpGridNav.ts handles the timing.
+    //
+    // Replaces the previous subscribeSectorEntry + setTimeout(EXIT_DELAY_MS)
+    // pattern with a clean, phase-aligned subscription.
+    const unsub = subscribeWarpSectorAdvance(() => {
+      // Cancel any previous in-flight animation (rapid sector hops)
       if (rafRef.current !== 0) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = 0;
@@ -258,11 +256,8 @@ export function WarpExitMaterialize() {
         timerRef.current = null;
       }
 
-      // Delay until the EXIT phase begins (after ENTRY + TUNNEL have elapsed)
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null;
-        startExitAnimation();
-      }, EXIT_DELAY_MS);
+      // Start immediately — we are already at the EXIT phase onset
+      startExitAnimation();
     });
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
