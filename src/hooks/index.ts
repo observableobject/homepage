@@ -6,3 +6,5 @@ export { useMicrophone } from './useMicrophone';
 export type { MicState, MicCallbacks, MicHandle, PersistedPermission } from './useMicrophone';
 export { useRenderLoop } from './useRenderLoop';
 export type { RenderCallback, RenderPriority, RenderLoopHandle } from './useRenderLoop';
+export { useWarpTransition } from './useWarpTransition';
+export type { WarpTransitionState, WarpTransitionHandle, UseWarpTransitionOptions } from './useWarpTransition';
