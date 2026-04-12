@@ -24,23 +24,56 @@
 
 import { useRef, useEffect, useState, useCallback } from "react";
 import {
-  subscribePalette,
-  getPaletteIndex,
-  PALETTE_ACCENTS,
-  type PaletteIndex,
-} from "@/lib/paletteStore";
+  subscribeSectorAccent,
+  getSectorAccent,
+} from "@/lib/sectorAccentStore";
+import type { PaletteColor } from "@/lib/sectorPalette";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /** Outer ring diameter in CSS pixels. */
-const RING_SIZE = 132;
+export const RING_SIZE = 132;
 
-/** Inner knob diameter in CSS pixels. */
-const KNOB_SIZE = 50;
+/** Inner knob (thumb nub) diameter in CSS pixels. */
+export const KNOB_SIZE = 50;
 
 /** Maximum knob travel from ring centre (px). Slightly less than ring radius
  *  so the knob never clips outside the ring border. */
-const MAX_TRAVEL = (RING_SIZE - KNOB_SIZE) / 2 - 4;
+export const MAX_TRAVEL = (RING_SIZE - KNOB_SIZE) / 2 - 4;
+
+/** Z-index for the joystick overlay — matches MobileHUD stacking layer. */
+export const JOYSTICK_Z_INDEX = 20;
+
+// ─── Opacity constants ────────────────────────────────────────────────────────
+// Named so designers can tune active/idle states without hunting magic numbers.
+
+/** Ring border opacity when idle (no touch active). */
+export const RING_BORDER_OPACITY_IDLE = 0.20;
+/** Ring border opacity when a touch is active. */
+export const RING_BORDER_OPACITY_ACTIVE = 0.55;
+
+/** Ring background opacity when idle. */
+export const RING_BG_OPACITY_IDLE = 0.08;
+/** Ring background opacity when a touch is active. */
+export const RING_BG_OPACITY_ACTIVE = 0.18;
+
+/** Knob (thumb nub) border opacity when idle. */
+export const KNOB_BORDER_OPACITY_IDLE = 0.30;
+/** Knob (thumb nub) border opacity when a touch is active. */
+export const KNOB_BORDER_OPACITY_ACTIVE = 0.70;
+
+/** Knob (thumb nub) background opacity when idle. */
+export const KNOB_BG_OPACITY_IDLE = 0.06;
+/** Knob (thumb nub) background opacity when a touch is active. */
+export const KNOB_BG_OPACITY_ACTIVE = 0.15;
+
+/** Centre-dot opacity (always slightly visible as a static reference point). */
+export const CENTRE_DOT_OPACITY = 0.3;
+
+/** Inner knob dot opacity when idle. */
+export const KNOB_DOT_OPACITY_IDLE = 0.7;
+/** Inner knob dot opacity when a touch is active. */
+export const KNOB_DOT_OPACITY_ACTIVE = 1.0;
 
 // ─── Touch-device detection ───────────────────────────────────────────────────
 //
@@ -78,7 +111,7 @@ export interface VirtualJoystickProps {
  */
 export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
   const isTouch = useTouchDevice();
-  const [paletteIdx, setPaletteIdx] = useState<PaletteIndex>(getPaletteIndex);
+  const [accent, setAccent] = useState<PaletteColor>(getSectorAccent);
 
   // Knob offset from ring centre in CSS pixels [x, y].
   const [knobOffset, setKnobOffset] = useState<[number, number]>([0, 0]);
@@ -89,8 +122,8 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
   // Ring element ref — used to read ring centre for delta calculation.
   const ringRef = useRef<HTMLDivElement>(null);
 
-  // Subscribe to palette changes.
-  useEffect(() => subscribePalette(setPaletteIdx), []);
+  // Subscribe to sector accent changes.
+  useEffect(() => subscribeSectorAccent(({ accent: a }) => setAccent(a)), []);
 
   // Inject joystick keyframe styles once (active pulse, knob press scale).
   useEffect(() => {
@@ -223,15 +256,16 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
   // Only render on touch devices.
   if (!isTouch) return null;
 
-  const accent = PALETTE_ACCENTS[paletteIdx];
-  const { r, g, b } = accent;
+  const r = Math.round(accent.r * 255);
+  const g = Math.round(accent.g * 255);
+  const b = Math.round(accent.b * 255);
 
   const isActive = activeTouchId.current !== null;
 
-  const ringBorderColor = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.55 : 0.20})`;
-  const ringBg = `rgba(0, 0, 0, ${isActive ? 0.18 : 0.08})`;
-  const knobColor = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.70 : 0.30})`;
-  const knobBg = `rgba(${r}, ${g}, ${b}, ${isActive ? 0.15 : 0.06})`;
+  const ringBorderColor = `rgba(${r}, ${g}, ${b}, ${isActive ? RING_BORDER_OPACITY_ACTIVE : RING_BORDER_OPACITY_IDLE})`;
+  const ringBg = `rgba(0, 0, 0, ${isActive ? RING_BG_OPACITY_ACTIVE : RING_BG_OPACITY_IDLE})`;
+  const knobColor = `rgba(${r}, ${g}, ${b}, ${isActive ? KNOB_BORDER_OPACITY_ACTIVE : KNOB_BORDER_OPACITY_IDLE})`;
+  const knobBg = `rgba(${r}, ${g}, ${b}, ${isActive ? KNOB_BG_OPACITY_ACTIVE : KNOB_BG_OPACITY_IDLE})`;
 
   const [kx, ky] = knobOffset;
 
@@ -244,10 +278,10 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
         position: "fixed",
         bottom: "max(1.5rem, calc(env(safe-area-inset-bottom, 0px) + 1rem))",
         right: "max(1.5rem, calc(env(safe-area-inset-right, 0px) + 1rem))",
-        zIndex: 20,
         // CSS custom property for the pulse animation colour.
         // @ts-expect-error — CSS custom property assignment
         "--joystick-accent-glow": `rgba(${r}, ${g}, ${b}, 0.5)`,
+        zIndex: JOYSTICK_Z_INDEX,
       }}
     >
       {/* Outer ring — touch target covers the whole joystick area */}
@@ -289,7 +323,7 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
             width: 4,
             height: 4,
             borderRadius: "50%",
-            background: `rgba(${r}, ${g}, ${b}, 0.3)`,
+            background: `rgba(${r}, ${g}, ${b}, ${CENTRE_DOT_OPACITY})`,
             pointerEvents: "none",
           }}
         />
@@ -322,7 +356,7 @@ export function VirtualJoystick({ onMove, onRelease }: VirtualJoystickProps) {
               height: 8,
               borderRadius: "50%",
               background: knobColor,
-              opacity: isActive ? 1 : 0.7,
+              opacity: isActive ? KNOB_DOT_OPACITY_ACTIVE : KNOB_DOT_OPACITY_IDLE,
               transition: "background 0.35s ease, opacity 0.2s ease",
             }}
           />
