@@ -37,8 +37,9 @@
  * ```
  */
 
-import { sectorPaletteFromCoords, type PaletteColor } from './sectorPalette';
+import { type PaletteColor } from './sectorPalette';
 import { HOME_SECTOR } from './sectorSeed';
+import { getPaletteIndex, PALETTE_ACCENTS } from './paletteStore';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -60,12 +61,37 @@ export type SectorAccentListener = (payload: SectorAccentPayload) => void;
 let _payload: SectorAccentPayload | null = null;
 const _listeners = new Set<SectorAccentListener>();
 
-/** Lazy-initialise with the home sector palette on first read. */
+/**
+ * Build a PaletteColor from the current global palette accent (0-255 RGB).
+ * All sectors share the same accent so the "universe" color scheme is uniform.
+ */
+function _paletteColorFromGlobal(): { accent: PaletteColor; bg: PaletteColor } {
+  const pa = PALETTE_ACCENTS[getPaletteIndex()];
+  const r01 = pa.r / 255, g01 = pa.g / 255, b01 = pa.b / 255;
+  const accent: PaletteColor = {
+    h: 0, s: 80, l: 60,
+    r: r01, g: g01, b: b01,
+    hex: pa.color,
+    css: pa.color,
+    rgba: (alpha) => pa.colorAlpha(alpha),
+  };
+  // Near-black background tint — same across all palettes for deep-space feel
+  const bg: PaletteColor = {
+    h: 0, s: 10, l: 5,
+    r: 0.06, g: 0.06, b: 0.08,
+    hex: '#0f0f14',
+    css: '#0f0f14',
+    rgba: (alpha) => `rgba(15, 15, 20, ${alpha})`,
+  };
+  return { accent, bg };
+}
+
+/** Lazy-initialise with the current global palette on first read. */
 function _ensureInit(): SectorAccentPayload {
   if (_payload === null) {
     const [hc, hr] = HOME_SECTOR;
-    const pal = sectorPaletteFromCoords(hc, hr);
-    _payload = { accent: pal.accent, bg: pal.background, col: hc, row: hr };
+    const { accent, bg } = _paletteColorFromGlobal();
+    _payload = { accent, bg, col: hc, row: hr };
     _applyCssVars(_payload);
   }
   return _payload;
@@ -121,13 +147,32 @@ function _applyCssVars(p: SectorAccentPayload): void {
  * @param col  Target sector column (wrapped mod GRID_COLS internally).
  * @param row  Target sector row   (wrapped mod GRID_ROWS internally).
  */
+/**
+ * Notify all subscribers that the active sector has changed.
+ *
+ * Uses the current global palette accent (not per-sector colors) so all
+ * sectors share the same color scheme.  Pressing P changes the global palette
+ * which propagates to every sector uniformly via `notifyGlobalPaletteAccent`.
+ */
 export function notifySectorAccentChange(col: number, row: number): void {
-  const pal = sectorPaletteFromCoords(col, row);
-  _payload = { accent: pal.accent, bg: pal.background, col, row };
+  const { accent, bg } = _paletteColorFromGlobal();
+  _payload = { accent, bg, col, row };
   _applyCssVars(_payload);
   for (const fn of _listeners) {
     fn(_payload);
   }
+}
+
+/**
+ * Re-broadcast the current accent after a global palette change (P key).
+ *
+ * Call this whenever the active palette index changes so UI components
+ * (DockOverlay, SectorLabel, MobileHUD) update their accent tint immediately.
+ */
+export function notifyGlobalPaletteAccent(): void {
+  const col = _payload?.col ?? HOME_SECTOR[0];
+  const row = _payload?.row ?? HOME_SECTOR[1];
+  notifySectorAccentChange(col, row);
 }
 
 /**

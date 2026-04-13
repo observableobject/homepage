@@ -198,16 +198,17 @@ export function DockOverlay({
       style={{
         // ── Layout ────────────────────────────────────────────────────────
         position: "fixed",
-        inset: 0,
+        inset: "5%",
         zIndex: 50,
+        borderRadius: "12px",
 
         // ── Background ────────────────────────────────────────────────────
         background: overlayBg,
-        borderTop: `1px solid ${accentBorder}`,
+        border: `1px solid ${accentBorder}`,
 
         // ── Palette-driven glow ───────────────────────────────────────────
         // Subtle accent shimmer at the top edge.
-        boxShadow: `inset 0 1px 40px rgba(${ar}, ${ag}, ${ab}, 0.08)`,
+        boxShadow: `inset 0 1px 40px rgba(${ar}, ${ag}, ${ab}, 0.08), 0 0 60px rgba(${ar}, ${ag}, ${ab}, 0.08)`,
 
         // ── Visibility / transition ───────────────────────────────────────
         opacity: overlayOpacity,
@@ -225,7 +226,7 @@ export function DockOverlay({
         style={{
           position: "relative",
           minHeight: "100%",
-          padding: "max(3.5rem, calc(env(safe-area-inset-top, 0px) + 3rem)) 1.5rem 2rem",
+          padding: "3rem 1.5rem 2rem",
           maxWidth: 680,
           margin: "0 auto",
           // Accent-tinted text color for content rendered inside.
@@ -242,9 +243,9 @@ export function DockOverlay({
           onClick={onUndockRequest}
           aria-label="Close and fly back out"
           style={{
-            position: "fixed",
-            top: "max(1rem, calc(env(safe-area-inset-top, 0px) + 0.75rem))",
-            left: "max(1rem, calc(env(safe-area-inset-left, 0px) + 0.75rem))",
+            position: "absolute",
+            top: "0.75rem",
+            right: "0.75rem",
             zIndex: 51,
             width: 36,
             height: 36,

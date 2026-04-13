@@ -6,7 +6,7 @@ import { MicIndicator } from "@/components/ui/MicIndicator";
 import { MobileHUD } from "./MobileHUD";
 import { RocketOverlay } from "./RocketOverlay";
 import { WarpCanvas, WarpCanvasHandle } from "./WarpCanvas";
-import { LandmarkCanvas } from "./LandmarkCanvas";
+import { LandmarkBlob } from "./LandmarkBlob";
 import { RadarOverlay } from "./RadarOverlay";
 import { OverlayGLCanvas, OverlayGLCanvasHandle } from "./OverlayGLCanvas";
 import { VirtualJoystick } from "./VirtualJoystick";
@@ -26,6 +26,7 @@ import { useMicrophone } from "@/hooks/useMicrophone";
 import {
   notifyPaletteChange,
   getPaletteIndex,
+  subscribePalette,
   PALETTE_COUNT,
   PALETTE_ACCENTS,
 } from "@/lib/paletteStore";
@@ -70,7 +71,10 @@ import {
 import { sectorPaletteFromCoords } from "@/lib/sectorPalette";
 import { HOME_SECTOR, sectorSeed, contentSectorKey } from "@/lib/sectorSeed";
 import type { ContentSectorKey } from "@/lib/sectorSeed";
-import { notifySectorAccentChange } from "@/lib/sectorAccentStore";
+import {
+  notifySectorAccentChange,
+  notifyGlobalPaletteAccent,
+} from "@/lib/sectorAccentStore";
 import {
   subscribeWarpSectorAdvance,
   subscribeWarpStart,
@@ -120,6 +124,13 @@ import {
   type FluidDissolveProgramHandle,
 } from "./overlayShaders";
 import { subscribeDockReady, suppressDockReady } from "@/lib/proximityStore";
+import dynamic from "next/dynamic";
+
+// Dynamically import BlobDockScene to keep Three.js out of the main FluidScene chunk.
+const BlobDockScene = dynamic(
+  () => import("@/components/blob/BlobDockScene").then((m) => ({ default: m.BlobDockScene })),
+  { ssr: false }
+);
 
 // ─── WebGL utilities ──────────────────────────────────────────────────────────
 
@@ -1205,20 +1216,42 @@ function ContentShell({ contentKey }: { contentKey: ContentSectorKey | null }) {
   };
 
   return (
-    <div style={{ paddingTop: "2rem" }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        height: "100%",
+        minHeight: "60vh",
+        gap: "2rem",
+      }}
+    >
+      {/* Original WebGL blob — ambient deformation only, no rotation/mouse */}
+      <div
+        style={{
+          width: "clamp(200px, 40vmin, 360px)",
+          height: "clamp(200px, 40vmin, 360px)",
+          flexShrink: 0,
+        }}
+      >
+        <BlobDockScene />
+      </div>
+
       <h1
         style={{
           fontSize: "0.65rem",
           fontWeight: 600,
           letterSpacing: "0.4em",
           textTransform: "uppercase",
-          marginBottom: "2rem",
           opacity: 0.6,
+          margin: 0,
         }}
       >
         {TITLES[contentKey]}
       </h1>
-      <p style={{ opacity: 0.3, fontSize: "0.7rem", letterSpacing: "0.15em" }}>
+
+      <p style={{ opacity: 0.3, fontSize: "0.7rem", letterSpacing: "0.15em", margin: 0 }}>
         · · ·
       </p>
     </div>
@@ -1790,6 +1823,27 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // ── Global palette → dye accent sync ─────────────────────────────────────────
+  //
+  // When the P key cycles the global palette, update the dye injection accent
+  // refs so exhaust contrail + pointer/tap dye colors match the new palette.
+  // All sectors share the same global palette — no per-sector color variation.
+  useEffect(() => {
+    const updateDyeFromPalette = (index: PaletteIndex) => {
+      const pa = PALETTE_ACCENTS[index];
+      const r = pa.r / 255, g = pa.g / 255, b = pa.b / 255;
+      sectorDyeAccentRef.current = [r, g, b];
+      // All 6 anchor dye sites get the same global accent color.
+      const adc = sectorAnchorDyeColorsRef.current;
+      for (let i = 0; i < 6; i++) {
+        adc[i * 3] = r; adc[i * 3 + 1] = g; adc[i * 3 + 2] = b;
+      }
+    };
+    updateDyeFromPalette(getPaletteIndex()); // initialize on mount
+    return subscribePalette(updateDyeFromPalette);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // ── Sub-AC 2a-ii: Proximity dock trigger → docking phase ───────────────────
   //
   // subscribeDockReady fires exactly once each time the rocket enters the dock
@@ -1825,6 +1879,7 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
   // Animation timing matches DISSOLVE_DURATION_MS so the WebGL wave and the
   // CSS opacity veil (DockOverlay) complete simultaneously.
   useEffect(() => {
+    let phaseTimer: ReturnType<typeof setTimeout> | null = null;
     if (dockPhase === "docking") {
       dissolveAnimRef.current = {
         startTime:      performance.now(),
@@ -1832,6 +1887,9 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         targetProgress: 1.0,
         durationMs:     DISSOLVE_DURATION_MS,
       };
+      // Advance to 'docked' after the dissolve wave completes so the
+      // DockOverlay CSS opacity transition (0→1) can play.
+      phaseTimer = setTimeout(() => setDockPhase("docked"), DISSOLVE_DURATION_MS);
     } else if (dockPhase === "undocking") {
       dissolveAnimRef.current = {
         startTime:      performance.now(),
@@ -1840,13 +1898,31 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         durationMs:     DISSOLVE_DURATION_MS,
       };
     } else if (dockPhase === "docked") {
-      // CSS opacity has finished — snap dissolve to 1 so the two layers agree.
+      // Snap dissolve to 1 — content is fully visible.
       dissolveProgressRef.current = 1.0;
       dissolveAnimRef.current     = null;
     } else {
       // idle — snap dissolve to 0; no wave visible.
       dissolveProgressRef.current = 0.0;
       dissolveAnimRef.current     = null;
+    }
+    return () => { if (phaseTimer !== null) clearTimeout(phaseTimer); };
+  }, [dockPhase]);
+
+  // ── Freeze rocket + input while docked ─────────────────────────────────────
+  //
+  // Immobilise the rocket during the entire dock sequence (docking → docked →
+  // undocking).  Only unfreeze when the phase returns to idle.
+  //
+  // Compatible with warp's use of the same freeze mechanism: proximity checks
+  // (tickProximity) are already gated by isGameFrozen(), so dock entry cannot
+  // trigger a warp while frozen.  Warp always completes before dock starts.
+  useEffect(() => {
+    if (dockPhase === "docking" || dockPhase === "docked" || dockPhase === "undocking") {
+      freezeGameLoop();
+    } else {
+      // idle — restore normal movement
+      unfreezeGameLoop();
     }
   }, [dockPhase]);
 
@@ -3196,11 +3272,11 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
             gl.getUniformLocation(prog, "u_sectorPaletteStopCount"),
             sectorPaletteStopCountRef.current,
           );
-          // Enable sector palette mode — procedural sector colors override
-          // the indexed static palettes (u_palette) for the sector grid system.
+          // Disable sector palette mode — global indexed palette (u_palette /
+          // P key) controls all sectors uniformly. No per-sector color override.
           gl.uniform1i(
             gl.getUniformLocation(prog, "u_useSectorPalette"),
-            1,
+            0,
           );
         }
 
@@ -3498,100 +3574,14 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
           const tunnelT = _wormholeTunnelProgress;
 
           if (tunnelT > 0.005) {
-            // ── Sub-AC 3c-ii: Compute direction-aware focal point ──────────────
-            //
-            // Read the active warp context (zero-overhead pull — no subscribe
-            // needed, the navigation state machine keeps it live for the full
-            // transition window).  Offset originX/Y by 12% toward the traversal
-            // direction so star streaks converge at the "destination" side of the
-            // viewport, reinforcing the spatial direction of the hop.
-            let wormholeOriginX = 0.5;
-            let wormholeOriginY = 0.5;
-            let warpDestLabel   = ""; // "[col,row]" or "SECTOR" for content
-
-            const activeWarpCtx = getActiveWarpContext();
-            if (activeWarpCtx) {
-              const { dx, dy } = warpTraversalVector(activeWarpCtx);
-              const vecLen = Math.sqrt(dx * dx + dy * dy) || 1;
-              const nx = dx / vecLen;
-              const ny = dy / vecLen;
-              // Focal point drifts 12% toward travel direction
-              wormholeOriginX = 0.5 + nx * 0.12;
-              wormholeOriginY = 0.5 + ny * 0.12;
-
-              // Build destination label: content-sector name takes priority,
-              // otherwise show grid coordinates.
-              const destInfo = getSectorInfo(activeWarpCtx.toCol, activeWarpCtx.toRow);
-              if (destInfo.content) {
-                warpDestLabel = destInfo.content.toUpperCase();
-              } else if (destInfo.isHome) {
-                warpDestLabel = "HOME";
-              } else {
-                warpDestLabel = `${activeWarpCtx.toCol},${activeWarpCtx.toRow}`;
-              }
-            }
-
-            // ── Lazy-init renderer ─────────────────────────────────────────────
-            if (!wormholeRendererRef.current) {
-              wormholeRendererRef.current = createWormholeRenderer({
-                intensity:        tunnelT,
-                speed:            lerp(0.3, 2.5, tunnelT),
-                streakMultiplier: lerp(0.5, 3.0, tunnelT),
-                starCount:        120,
-                vortex:           true,
-                vortexRings:      6,
-                color:            "#ffffff",
-                originX:          wormholeOriginX,
-                originY:          wormholeOriginY,
-              });
-            } else {
-              // ── Update renderer config from tunnel progress + context ────────
-              // All five params update each frame so the focal point tracks the
-              // direction in real time (handles rapid re-triggers gracefully).
-              wormholeRendererRef.current.setConfig({
-                intensity:        tunnelT,
-                speed:            lerp(0.3, 2.5, tunnelT),
-                streakMultiplier: lerp(0.5, 3.0, tunnelT),
-                originX:          wormholeOriginX,
-                originY:          wormholeOriginY,
-              });
-            }
-
-            // ── Draw one frame of wormhole geometry ────────────────────────────
-            const { ctx, width, height, dpr } = warpHandle;
+            // Star-streak / vortex-mesh overlay removed — fluid warp effect
+            // (WebGL dissolve + chromatic aberration) provides the transition
+            // visual without the cheesy hyperdrive light-from-center overlay.
+            // Canvas stays clear (transparent) during the warp; input blocking
+            // is still active via the blockInput prop on WarpCanvas.
+            const { ctx, width, height } = warpHandle;
             if (ctx && width > 0 && height > 0) {
               ctx.clearRect(0, 0, width, height);
-              wormholeRendererRef.current.draw(ctx, width, height, timestamp);
-
-              // ── Sub-AC 3c-ii: Destination sector label ─────────────────────
-              //
-              // Draw the destination sector identifier at the tunnel's focal
-              // point, fading in and out with the wormhole intensity.  The text
-              // is intentionally small and low-contrast so it reads as spatial
-              // context rather than UI chrome.
-              //
-              // Label alpha peaks at tunnelT = 1 (TUNNEL-phase maximum).  A
-              // minimum-threshold gate avoids painting nearly-invisible text on
-              // the first/last few frames.
-              if (warpDestLabel) {
-                const labelAlpha = tunnelT * 0.55; // max 55% — subtle spatial cue
-                if (labelAlpha > 0.04) {
-                  const fontSizePx = Math.round(12 * (dpr ?? 1));
-                  const cx = wormholeOriginX * width;
-                  const cy = wormholeOriginY * height;
-                  // Offset label below the focal point (16 physical px gap)
-                  const labelY = cy + 16 * (dpr ?? 1);
-
-                  ctx.save();
-                  ctx.font         = `600 ${fontSizePx}px ui-monospace, 'SF Mono', 'Cascadia Code', monospace`;
-                  ctx.textAlign    = "center";
-                  ctx.textBaseline = "top";
-                  ctx.letterSpacing = "0.25em";
-                  ctx.fillStyle    = `rgba(255,255,255,${labelAlpha.toFixed(3)})`;
-                  ctx.fillText(warpDestLabel, cx, labelY);
-                  ctx.restore();
-                }
-              }
             }
           } else if (_wormholeTunnelProgress <= 0.005 && warpHandle.ctx) {
             // Warp idle — clear the canvas so it doesn't sit on top of the sim.
@@ -4252,6 +4242,8 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
     paletteRef.current = next;
     paletteBlendRef.current = 0;
     notifyPaletteChange(next);
+    // Sync UI accent colors (DockOverlay, SectorLabel, MobileHUD) to new palette.
+    notifyGlobalPaletteAccent();
   }, []);
 
   const handleFaster = useCallback(() => {
@@ -4401,7 +4393,7 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
         sectors via world-to-sector coordinate offset math.  Subscribes
         internally to sector-entry events — no FluidScene state required.
       */}
-      <LandmarkCanvas />
+      <LandmarkBlob />
       {/*
         AC 9: Radar overlay — directional arrow HUD.
         z-index 20: above landmark canvas (5) and rocket (10), below warp canvas (30)

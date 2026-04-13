@@ -115,9 +115,9 @@ export enum WarpPhase {
  *     an abrupt cut.  Gives the eye time to read the new sector colour.
  */
 export const WARP_PHASE_DURATIONS_MS: Readonly<Record<WarpPhase.ENTRY | WarpPhase.TUNNEL | WarpPhase.EXIT, number>> = {
-  [WarpPhase.ENTRY]:  400,
-  [WarpPhase.TUNNEL]: 300,
-  [WarpPhase.EXIT]:   500,
+  [WarpPhase.ENTRY]:  200,
+  [WarpPhase.TUNNEL]: 150,
+  [WarpPhase.EXIT]:   250,
 } as const;
 
 /**

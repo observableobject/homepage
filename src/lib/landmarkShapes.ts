@@ -110,14 +110,23 @@ const DEFAULT_LINE_WIDTH = 1.5;
  */
 const GLOW_BLUR_FACTOR = 0.7;
 
-// ─── About — Person icon ("ring") ─────────────────────────────────────────────
+// ─── Universal landmark — Pulsating blob ─────────────────────────────────────
 
 /**
- * Draw the **About** landmark: a person / silhouette icon.
+ * Fixed radial offsets for the organic blob shape.
+ * Pre-computed so the shape is consistent across frames —
+ * only the radius pulses with glowIntensity.
+ */
+const BLOB_OFFSETS = [0.12, -0.18, 0.15, -0.10, 0.20, -0.14, 0.10, -0.16];
+const BLOB_POINTS  = BLOB_OFFSETS.length;
+
+/**
+ * Draw the universal pulsating blob landmark.
  *
- * Geometry (centred at `(x, y)`, fits within `radius`):
- *   - Filled circle for the head (upper quarter of the bounding box)
- *   - Arc for the shoulders / torso (lower half — open arc from ~210° to ~330°)
+ * Used for ALL sector types (about, work, contact) — matches the organic
+ * blob aesthetic from the original BlobDeformation component.  The blob
+ * radius breathes with `glowIntensity` so the LandmarkCanvas animation
+ * clock drives a unified pulsating-sphere effect.
  *
  * @param ctx     2D canvas rendering context.
  * @param x       Centre X in canvas pixels.
@@ -125,74 +134,7 @@ const GLOW_BLUR_FACTOR = 0.7;
  * @param radius  Half the available pixel budget.
  * @param opts    Optional style overrides.
  */
-export function drawRingLandmark(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  radius: number,
-  opts: LandmarkDrawOptions = {},
-): void {
-  const color        = opts.color        ?? DEFAULT_COLOR;
-  const alpha        = opts.alpha        ?? DEFAULT_ALPHA;
-  const lineWidth    = opts.lineWidth    ?? DEFAULT_LINE_WIDTH;
-  const glowEnabled  = opts.glowEnabled  ?? true;
-  const glowIntensity = opts.glowIntensity ?? 1.0;
-
-  const prevAlpha = ctx.globalAlpha;
-  ctx.globalAlpha = prevAlpha * alpha;
-
-  ctx.save();
-  ctx.strokeStyle = color;
-  ctx.fillStyle   = color;
-  ctx.lineWidth   = lineWidth;
-
-  // ── Radial glow pass ──────────────────────────────────────────────────────
-  // Uses ctx.shadowBlur so no extra fill/stroke calls are emitted.
-  // Automatically cleaned up when ctx.restore() is called.
-  if (glowEnabled && glowIntensity > 0) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * glowIntensity;
-  }
-
-  // Head: small filled circle, centred above the middle
-  const headRadius = radius * 0.28;
-  const headCY     = y - radius * 0.25;
-
-  ctx.beginPath();
-  ctx.arc(x, headCY, headRadius, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Shoulders: open arc below the head
-  // The arc represents the top of the torso/shoulders silhouette
-  const shoulderRadius = radius * 0.55;
-  const shoulderCY     = y + radius * 0.35;
-  const startAngle     = Math.PI + Math.PI * 0.2; // ~216°
-  const endAngle       = -Math.PI * 0.2;           // ~-36° = ~324°
-
-  ctx.beginPath();
-  ctx.arc(x, shoulderCY, shoulderRadius, startAngle, endAngle, false);
-  ctx.stroke();
-
-  ctx.restore();
-  ctx.globalAlpha = prevAlpha;
-}
-
-// ─── Work — Grid icon ("gate") ────────────────────────────────────────────────
-
-/**
- * Draw the **Work** landmark: a 3×3 grid of small squares (portfolio/case icon).
- *
- * Geometry (centred at `(x, y)`, fits within `radius`):
- *   - Nine small filled squares arranged in a uniform 3×3 grid.
- *   - Grid spans ~90% of the bounding box; cells have equal padding.
- *
- * @param ctx     2D canvas rendering context.
- * @param x       Centre X in canvas pixels.
- * @param y       Centre Y in canvas pixels.
- * @param radius  Half the available pixel budget.
- * @param opts    Optional style overrides.
- */
-export function drawGateLandmark(
+export function drawBlobLandmark(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -204,114 +146,97 @@ export function drawGateLandmark(
   const glowEnabled  = opts.glowEnabled  ?? true;
   const glowIntensity = opts.glowIntensity ?? 1.0;
 
-  const prevAlpha = ctx.globalAlpha;
-  ctx.globalAlpha = prevAlpha * alpha;
+  // Radius breathes between 85% and 100% of the budget based on glow phase.
+  const pulsedR = radius * (0.85 + 0.15 * glowIntensity);
 
+  const prevAlpha = ctx.globalAlpha;
   ctx.save();
   ctx.fillStyle = color;
 
-  // ── Radial glow pass ──────────────────────────────────────────────────────
-  // Uses ctx.shadowBlur — no extra fill() calls, so the 9-cell count stays exact.
-  // Automatically cleaned up when ctx.restore() is called.
   if (glowEnabled && glowIntensity > 0) {
     ctx.shadowColor = color;
-    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * glowIntensity;
+    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * 1.4 * glowIntensity;
   }
 
-  // Grid geometry
-  const gridSize   = radius * 1.6;       // total bounding box side length
-  const cols       = 3;
-  const rows       = 3;
-  const gap        = gridSize * 0.18;    // gap between cells
-  const cellSize   = (gridSize - gap * (cols - 1)) / cols;
-  const originX    = x - gridSize / 2;
-  const originY    = y - gridSize / 2;
+  // ── Outer diffuse halo ────────────────────────────────────────────────────
+  ctx.globalAlpha = alpha * 0.10 * glowIntensity;
+  ctx.beginPath();
+  ctx.arc(x, y, pulsedR * 1.15, 0, Math.PI * 2);
+  ctx.fill();
 
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols; col++) {
-      const cx = originX + col * (cellSize + gap);
-      const cy = originY + row * (cellSize + gap);
-      // Rounded square cells
-      const r = Math.max(1, cellSize * 0.2);
-      roundRect(ctx, cx, cy, cellSize, cellSize, r);
-      ctx.fill();
-    }
+  // ── Middle ring (semi-transparent) ────────────────────────────────────────
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = alpha * 0.22;
+  ctx.beginPath();
+  ctx.arc(x, y, pulsedR * 0.82, 0, Math.PI * 2);
+  ctx.fill();
+
+  // ── Organic blob outline via smooth quadratic beziers ─────────────────────
+  //
+  // Points are placed radially around (x, y) with small deterministic offsets
+  // that create an amoeba-like silhouette.  The offset magnitude is scaled by
+  // glowIntensity so the shape subtly morphs as it breathes.
+  ctx.globalAlpha = alpha * (0.55 + 0.2 * glowIntensity);
+
+  const wobble = 0.45 * glowIntensity; // morphing amplitude
+
+  // Compute all blob vertex positions
+  const bx: number[] = [];
+  const by: number[] = [];
+  for (let i = 0; i < BLOB_POINTS; i++) {
+    const angle = (i / BLOB_POINTS) * Math.PI * 2 - Math.PI / 2;
+    const r     = pulsedR * (0.78 + BLOB_OFFSETS[i] * wobble);
+    bx.push(x + Math.cos(angle) * r);
+    by.push(y + Math.sin(angle) * r);
   }
+
+  ctx.beginPath();
+  // Smooth closed loop: each segment uses the midpoint of adjacent vertices
+  // as the "hard" point, and the vertex itself as the control point —
+  // this guarantees C1 continuity with no cusps.
+  for (let i = 0; i < BLOB_POINTS; i++) {
+    const ni  = (i + 1) % BLOB_POINTS;
+    const mx  = (bx[i] + bx[ni]) / 2;
+    const my  = (by[i] + by[ni]) / 2;
+    if (i === 0) ctx.moveTo(mx, my);
+    ctx.quadraticCurveTo(bx[i], by[i], mx, my);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // ── Bright core highlight ─────────────────────────────────────────────────
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = alpha * (0.70 + 0.20 * glowIntensity);
+  ctx.beginPath();
+  ctx.arc(x - pulsedR * 0.18, y - pulsedR * 0.18, pulsedR * 0.28, 0, Math.PI * 2);
+  ctx.fill();
 
   ctx.restore();
   ctx.globalAlpha = prevAlpha;
 }
 
-// ─── Contact — Envelope icon ("beacon") ───────────────────────────────────────
+// ─── Legacy named exports (kept for backward compat with radar / tests) ───────
 
-/**
- * Draw the **Contact** landmark: an envelope / email icon.
- *
- * Geometry (centred at `(x, y)`, fits within `radius`):
- *   - Rectangular outline (the envelope body)
- *   - V-shaped flap drawn from the top two corners to the centre-top midpoint
- *     (the classic "open envelope" fold line)
- *
- * @param ctx     2D canvas rendering context.
- * @param x       Centre X in canvas pixels.
- * @param y       Centre Y in canvas pixels.
- * @param radius  Half the available pixel budget.
- * @param opts    Optional style overrides.
- */
+/** @deprecated — use drawBlobLandmark instead */
+export function drawRingLandmark(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, radius: number,
+  opts: LandmarkDrawOptions = {},
+): void { drawBlobLandmark(ctx, x, y, radius, opts); }
+
+/** @deprecated — use drawBlobLandmark instead */
+export function drawGateLandmark(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, radius: number,
+  opts: LandmarkDrawOptions = {},
+): void { drawBlobLandmark(ctx, x, y, radius, opts); }
+
+/** @deprecated — use drawBlobLandmark instead */
 export function drawBeaconLandmark(
   ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  radius: number,
+  x: number, y: number, radius: number,
   opts: LandmarkDrawOptions = {},
-): void {
-  const color        = opts.color        ?? DEFAULT_COLOR;
-  const alpha        = opts.alpha        ?? DEFAULT_ALPHA;
-  const lineWidth    = opts.lineWidth    ?? DEFAULT_LINE_WIDTH;
-  const glowEnabled  = opts.glowEnabled  ?? true;
-  const glowIntensity = opts.glowIntensity ?? 1.0;
-
-  const prevAlpha = ctx.globalAlpha;
-  ctx.globalAlpha = prevAlpha * alpha;
-
-  ctx.save();
-  ctx.strokeStyle = color;
-  ctx.fillStyle   = 'transparent';
-  ctx.lineWidth   = lineWidth;
-
-  // ── Radial glow pass ──────────────────────────────────────────────────────
-  // Uses ctx.shadowBlur — no extra stroke() calls emitted.
-  // Automatically cleaned up when ctx.restore() is called.
-  if (glowEnabled && glowIntensity > 0) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur  = radius * GLOW_BLUR_FACTOR * glowIntensity;
-  }
-
-  // Envelope body
-  const w = radius * 1.8;
-  const h = radius * 1.2;
-  const left   = x - w / 2;
-  const top    = y - h / 2;
-  const right  = x + w / 2;
-  const bottom = y + h / 2;
-
-  // Rectangle body
-  ctx.beginPath();
-  ctx.rect(left, top, w, h);
-  ctx.stroke();
-
-  // V-flap: top-left corner → centre-top midpoint → top-right corner
-  // The "V" dips down to ~40% of the envelope height
-  const flapDepth = h * 0.4;
-  ctx.beginPath();
-  ctx.moveTo(left,  top);
-  ctx.lineTo(x,     top + flapDepth);
-  ctx.lineTo(right, top);
-  ctx.stroke();
-
-  ctx.restore();
-  ctx.globalAlpha = prevAlpha;
-}
+): void { drawBlobLandmark(ctx, x, y, radius, opts); }
 
 // ─── Generic Dispatch ──────────────────────────────────────────────────────────
 
@@ -342,66 +267,9 @@ export function drawLandmarkShape(
   shapeType: LandmarkShapeType,
   opts: LandmarkDrawOptions = {},
 ): void {
-  switch (shapeType) {
-    case 'ring':
-      drawRingLandmark(ctx, x, y, radius, opts);
-      break;
-    case 'gate':
-      drawGateLandmark(ctx, x, y, radius, opts);
-      break;
-    case 'beacon':
-      drawBeaconLandmark(ctx, x, y, radius, opts);
-      break;
-    default: {
-      // Exhaustive check — TypeScript will surface unhandled variants.
-      const _exhaustive: never = shapeType;
-      console.warn('[landmarkShapes] unhandled shapeType:', _exhaustive);
-    }
-  }
+  // All landmark types render as the same pulsating blob for a unified aesthetic.
+  // The shapeType parameter is kept for future differentiation if needed.
+  void shapeType;
+  drawBlobLandmark(ctx, x, y, radius, opts);
 }
 
-// ─── Internal Helpers ──────────────────────────────────────────────────────────
-
-/**
- * Draw a rounded rectangle path onto `ctx`.
- *
- * Falls back to `ctx.roundRect` when available (Chrome 99+, Safari 15.4+),
- * otherwise draws four arcs manually so the function works on older WebKit
- * (e.g. older iOS Safari) without any polyfill.
- *
- * The function only creates the path — callers must call `ctx.fill()` or
- * `ctx.stroke()` themselves.
- *
- * @internal
- */
-function roundRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number,
-): void {
-  // Guard: radius cannot exceed half of the shortest side
-  const safeR = Math.min(r, w / 2, h / 2);
-
-  // Use native roundRect when available (avoids manual arc math)
-  if (typeof ctx.roundRect === 'function') {
-    ctx.beginPath();
-    ctx.roundRect(x, y, w, h, safeR);
-    return;
-  }
-
-  // Manual fallback: four arcs at each corner
-  ctx.beginPath();
-  ctx.moveTo(x + safeR, y);
-  ctx.lineTo(x + w - safeR, y);
-  ctx.arcTo(x + w, y,         x + w,     y + safeR,     safeR);
-  ctx.lineTo(x + w, y + h - safeR);
-  ctx.arcTo(x + w, y + h,     x + w - safeR, y + h,     safeR);
-  ctx.lineTo(x + safeR, y + h);
-  ctx.arcTo(x,     y + h,     x,         y + h - safeR, safeR);
-  ctx.lineTo(x,     y + safeR);
-  ctx.arcTo(x,     y,         x + safeR, y,             safeR);
-  ctx.closePath();
-}

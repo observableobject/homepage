@@ -53,10 +53,10 @@ describe("WARP_PHASE_DURATIONS_MS", () => {
     expect(WARP_PHASE_DURATIONS_MS[WarpPhase.EXIT]).toBeGreaterThan(0);
   });
 
-  it("default values match documented defaults (400/300/500)", () => {
-    expect(WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY]).toBe(400);
-    expect(WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL]).toBe(300);
-    expect(WARP_PHASE_DURATIONS_MS[WarpPhase.EXIT]).toBe(500);
+  it("default values match documented defaults (200/150/250)", () => {
+    expect(WARP_PHASE_DURATIONS_MS[WarpPhase.ENTRY]).toBe(200);
+    expect(WARP_PHASE_DURATIONS_MS[WarpPhase.TUNNEL]).toBe(150);
+    expect(WARP_PHASE_DURATIONS_MS[WarpPhase.EXIT]).toBe(250);
   });
 });
 
@@ -69,13 +69,13 @@ describe("WARP_TOTAL_DURATION_MS", () => {
     expect(WARP_TOTAL_DURATION_MS).toBe(expected);
   });
 
-  it("is within the 1000–2000 ms design constraint", () => {
-    expect(WARP_TOTAL_DURATION_MS).toBeGreaterThanOrEqual(1000);
+  it("is within the 300–2000 ms design constraint", () => {
+    expect(WARP_TOTAL_DURATION_MS).toBeGreaterThanOrEqual(300);
     expect(WARP_TOTAL_DURATION_MS).toBeLessThanOrEqual(2000);
   });
 
-  it("default total is 1200 ms", () => {
-    expect(WARP_TOTAL_DURATION_MS).toBe(1200);
+  it("default total is 600 ms", () => {
+    expect(WARP_TOTAL_DURATION_MS).toBe(600);
   });
 });
 

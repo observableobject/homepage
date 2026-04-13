@@ -53,8 +53,6 @@ export function MobileHUD({ onPalette, onLongPress }: MobileHUDProps) {
     document.head.appendChild(style);
   }, []);
 
-  if (!isTouch) return null;
-
   const r = Math.round(accent.r * 255);
   const g = Math.round(accent.g * 255);
   const b = Math.round(accent.b * 255);
