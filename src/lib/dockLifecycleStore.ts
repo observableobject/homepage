@@ -150,4 +150,31 @@ export function subscribeTransitionComplete(fn: DockLifecycleListener): () => vo
 export function _clearAllListeners(): void {
   _startListeners.clear();
   _completeListeners.clear();
+  _contentKeyListeners.clear();
+}
+
+// ─── Active dock content key ──────────────────────────────────────────────────
+
+/** The content key currently shown in the dock overlay, or null when closed. */
+let _currentDockContentKey: string | null = null;
+
+type ContentKeyListener = (key: string | null) => void;
+const _contentKeyListeners = new Set<ContentKeyListener>();
+
+/** Report which content sector is docking (call with null on undock). */
+export function setDockContentKey(key: string | null): void {
+  if (_currentDockContentKey === key) return;
+  _currentDockContentKey = key;
+  for (const fn of _contentKeyListeners) fn(key);
+}
+
+/** Snapshot of the currently-open dock content key. */
+export function getDockContentKey(): string | null {
+  return _currentDockContentKey;
+}
+
+/** Subscribe to dock content key changes. */
+export function subscribeDockContentKey(fn: ContentKeyListener): () => void {
+  _contentKeyListeners.add(fn);
+  return () => _contentKeyListeners.delete(fn);
 }

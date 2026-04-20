@@ -46,6 +46,7 @@ import {
 import {
   _emitTransitionStart,
   _emitTransitionComplete,
+  setDockContentKey,
 } from "@/lib/dockLifecycleStore";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -57,6 +58,8 @@ export type DockPhase = "idle" | "docking" | "docked" | "undocking";
 export interface DockOverlayProps {
   /** Current dock phase — controls veil opacity and interaction blocking. */
   phase: DockPhase;
+  /** Active content key — forwarded to dockLifecycleStore for external subscribers. */
+  contentKey?: string | null;
   /** Content to render in the docked full-screen view. */
   children?: React.ReactNode;
   /** Called when undock is requested (back-navigation affordance). */
@@ -84,6 +87,7 @@ export interface DockOverlayProps {
  */
 export function DockOverlay({
   phase,
+  contentKey,
   children,
   onUndockRequest,
   onPhaseTransitionEnd,
@@ -109,10 +113,14 @@ export function DockOverlay({
     prevPhaseRef.current = phase;
 
     if (phase === "docking" && prev !== "docking") {
+      setDockContentKey(contentKey ?? null);
       _emitTransitionStart("open");
     } else if (phase === "undocking" && prev !== "undocking") {
       _emitTransitionStart("close");
+    } else if (phase === "idle" && prev !== "idle") {
+      setDockContentKey(null);
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
 
   // Keep a ref to the current phase for use inside the transitionEnd handler

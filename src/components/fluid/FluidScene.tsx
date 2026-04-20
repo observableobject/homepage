@@ -74,6 +74,8 @@ import type { ContentSectorKey } from "@/lib/sectorSeed";
 import {
   notifySectorAccentChange,
   notifyGlobalPaletteAccent,
+  getSectorAccent,
+  subscribeSectorAccent,
 } from "@/lib/sectorAccentStore";
 import {
   subscribeWarpSectorAdvance,
@@ -125,6 +127,8 @@ import {
 } from "./overlayShaders";
 import { subscribeDockReady, suppressDockReady } from "@/lib/proximityStore";
 import dynamic from "next/dynamic";
+import { AboutText } from "@/components/content/AboutText";
+import { ContactList } from "@/components/content/ContactList";
 
 // Dynamically import BlobDockScene to keep Three.js out of the main FluidScene chunk.
 const BlobDockScene = dynamic(
@@ -1206,8 +1210,46 @@ export interface FluidSceneHandle {
  * Each sector renders its title and a sparse ellipsis indicator.
  * Full content arrives in post-launch iterations.
  */
+function AboutContent() {
+  return (
+    <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", height:"100%", minHeight:"60vh", gap:"2rem" }}>
+      <div style={{ width:"clamp(160px,32vmin,280px)", height:"clamp(160px,32vmin,280px)", flexShrink:0 }}>
+        <BlobDockScene />
+      </div>
+      <AboutText />
+    </div>
+  );
+}
+
+function ContactContent() {
+  const [accent, setAccent] = useState(() => {
+    const a = getSectorAccent();
+    return { r: Math.round(a.r * 255), g: Math.round(a.g * 255), b: Math.round(a.b * 255) };
+  });
+
+  useEffect(() => {
+    return subscribeSectorAccent(({ accent: a }) =>
+      setAccent({ r: Math.round(a.r * 255), g: Math.round(a.g * 255), b: Math.round(a.b * 255) })
+    );
+  }, []);
+
+  return (
+    <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", height:"100%", minHeight:"60vh", gap:"1.5rem", padding:"1rem" }}>
+      <h1 style={{ fontSize:"0.65rem", fontWeight:600, letterSpacing:"0.4em", textTransform:"uppercase", opacity:0.45, margin:0 }}>
+        Contact
+      </h1>
+      <div style={{ width:"100%", maxWidth:420 }}>
+        <ContactList accent={accent} />
+      </div>
+    </div>
+  );
+}
+
 function ContentShell({ contentKey }: { contentKey: ContentSectorKey | null }) {
   if (!contentKey) return null;
+
+  if (contentKey === "about") return <AboutContent />;
+  if (contentKey === "contact") return <ContactContent />;
 
   const TITLES: Record<ContentSectorKey, string> = {
     about:   "ABOUT",
@@ -1227,14 +1269,7 @@ function ContentShell({ contentKey }: { contentKey: ContentSectorKey | null }) {
         gap: "2rem",
       }}
     >
-      {/* Original WebGL blob — ambient deformation only, no rotation/mouse */}
-      <div
-        style={{
-          width: "clamp(200px, 40vmin, 360px)",
-          height: "clamp(200px, 40vmin, 360px)",
-          flexShrink: 0,
-        }}
-      >
+      <div style={{ width: "clamp(200px, 40vmin, 360px)", height: "clamp(200px, 40vmin, 360px)", flexShrink: 0 }}>
         <BlobDockScene />
       </div>
 
@@ -4470,6 +4505,7 @@ export const FluidScene = forwardRef<FluidSceneHandle, Record<string, never>>(
           animation (docked → undocking) rather than jumping straight to idle. */}
       <DockOverlay
         phase={dockPhase}
+        contentKey={currentContentKey}
         onUndockRequest={() => { suppressDockReady(1500); setDockPhase("undocking"); }}
         onPhaseTransitionEnd={(completedPhase) => {
           if (completedPhase === "docking")   setDockPhase("docked");

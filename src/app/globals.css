@@ -51,6 +51,16 @@ body {
   -ms-touch-action: none;
 }
 
+/* Static content pages (about/contact/work) — restore normal scroll + select */
+body.static-page {
+  overflow: auto;
+  height: auto;
+  min-height: 100dvh;
+  touch-action: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* Ensure canvas elements receive touch events without browser interference */
 canvas {
   touch-action: none;

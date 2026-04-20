@@ -7,6 +7,10 @@ import {
 } from "@/lib/sectorAccentStore";
 import type { PaletteColor } from "@/lib/sectorPalette";
 import { useTouchDevice } from "@/hooks/useTouchDevice";
+import {
+  subscribeDockContentKey,
+  getDockContentKey,
+} from "@/lib/dockLifecycleStore";
 
 const MAILTO = "mailto:vince@vincentfrascello.com";
 
@@ -26,11 +30,13 @@ const MAILTO = "mailto:vince@vincentfrascello.com";
 export function EmailIcon() {
   const [isHovered, setIsHovered] = useState(false);
   const [accent, setAccent] = useState<PaletteColor>(getSectorAccent);
+  const [hidden, setHidden] = useState(() => getDockContentKey() === "contact");
   const isTouch = useTouchDevice();
 
-  // Subscribe to sector accent changes
   useEffect(() => {
-    return subscribeSectorAccent(({ accent: a }) => setAccent(a));
+    const unsubAccent = subscribeSectorAccent(({ accent: a }) => setAccent(a));
+    const unsubDock = subscribeDockContentKey((key) => setHidden(key === "contact"));
+    return () => { unsubAccent(); unsubDock(); };
   }, []);
 
   const handleMouseEnter = useCallback(() => setIsHovered(true), []);
@@ -56,6 +62,8 @@ export function EmailIcon() {
   // Glow: accent-tinted drop shadow
   const shadowHovered = `0 4px 24px rgba(${r}, ${g}, ${b}, 0.35), 0 0 0 1px rgba(${r}, ${g}, ${b}, 0.15) inset`;
   const shadowResting = `0 2px 12px rgba(${r}, ${g}, ${b}, 0.12)`;
+
+  if (hidden) return null;
 
   return (
     <a
